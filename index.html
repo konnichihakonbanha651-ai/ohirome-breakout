@@ -1,0 +1,2111 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>衣装お披露目ブロック崩し</title>
+<style>
+  /* 背景は透明。OBS のブラウザソースでは、ここが透けて下の映像（動く立ち絵など）が見える */
+  html, body { margin: 0; padding: 0; background: rgba(0, 0, 0, 0); overflow: hidden; user-select: none; }
+  canvas { display: block; outline: none; }
+  /* 普通のブラウザで開いたとき、F2 キーで市松模様を出して透明か確かめられる */
+  body.checker {
+    background-color: #ddd;
+    background-image:
+      linear-gradient(45deg, #bbb 25%, transparent 25%), linear-gradient(-45deg, #bbb 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #bbb 75%), linear-gradient(-45deg, transparent 75%, #bbb 75%);
+    background-size: 24px 24px;
+    background-position: 0 0, 0 12px, 12px -12px, -12px 0;
+  }
+</style>
+</head>
+<body>
+<canvas id="cv" tabindex="0"></canvas>
+<script>
+"use strict";
+/* =====================================================================
+   衣装お披露目ブロック崩し（ブラウザ版）
+   ・背景は透明。OBS のブラウザソースに入れると、下の映像に重なる
+   ・遊ぶときは、ソースを右クリック →「対話」で開くウィンドウで操作する
+   ・設定はこのブラウザ（OBS の中のブラウザ）に自動で保存される
+   ===================================================================== */
+
+const APP_NAME = "衣装お披露目ブロック崩し";
+const FONT = '"Yu Gothic UI", "Meiryo", "Hiragino Sans", sans-serif';
+const SAVE_KEY = "ohirome_breakout_settings_v1";
+
+const WALL_SHAPES = ["なし", "下をふさぐ", "コの字", "囲む（上にすき間）", "手で置く"];
+const WALL_KINDS = ["ブロック", "すき間に線"];
+const PRESET_WALL = ["壊れない", "壊せる"];
+
+// ---- 初期設定（「設定を初期値に戻す」でこの値に戻る） ----
+const DEFAULTS = {
+  cols: 20, rows: 100, cw: 20, ch: 8,        // ブロックの数・大きさ
+  speed: 100, ballR: 3, baseSpeed: 480,      // 玉（速さは baseSpeed の何%か）
+  itemRate: 10, maxBalls: 50,               // アイテム
+  hpTop: 1, hpBottom: 1,                     // ブロックの固さ
+  wallShape: 0, wallKind: 0, wallSize: 50, presetWall: 0, breakHp: 3,
+  customWalls: {}, customEdges: {}, customHp: {},   // 手で置いた壁・線・固さ
+  volume: 10, soundOn: true, soundTone: 0,   // 音色 0 = やさしい / 1 = ファミコン風（とがった音）
+  paddleW: 170, paddleLenMul: 1, paddleH: 14, paddleAngle: 70, paddleSpeed: 950,
+  guideOn: true, guideLen: 420, guideWidth: 2,
+  showPct: true, milestones: true, hintOn: true, mouseOn: true,
+  cornerKick: 0.6, lineW: 4, debris: true, debrisScale: 0.4, flash: true,
+  msg: "新衣装お披露目！\nおめでとう！", topMargin: 20, lane: 100, sidePad: 8, confetti: true,
+  bounceArea: 0,   // 0 = ブロックの幅で跳ね返る / 1 = 画面（ソース）の端で跳ね返る
+  frameOn: 0,      // 0 = 跳ね返る場所に枠の線を表示する / 1 = 表示しない
+  topColor: [255, 138, 200], bottomColor: [138, 180, 255], edgeColor: "rgba(255,255,255,0.9)",
+  wallColor: [140, 148, 158], breakColor: [201, 150, 90],
+  itemKinds: ["×2", "×3", "+3"],
+  melody: [], melodyOn: false,               // 玉が当たったときの音の並び（MIDI の音の番号）
+};
+const clone = o => JSON.parse(JSON.stringify(o));
+let S = clone(DEFAULTS);
+
+function loadSettings() {
+  try {
+    const t = localStorage.getItem(SAVE_KEY);
+    if (t) S = Object.assign(clone(DEFAULTS), JSON.parse(t));
+    if (S.msg === "新衣装お披露目！") S.msg = DEFAULTS.msg;   // 前のメッセージのままなら、新しいメッセージにする
+  } catch (e) { S = clone(DEFAULTS); }
+}
+let saveJob = null;
+function saveSoon() {
+  clearTimeout(saveJob);
+  saveJob = setTimeout(() => {
+    try { localStorage.setItem(SAVE_KEY, JSON.stringify(S)); } catch (e) { /* 保存できない環境 */ }
+  }, 300);
+}
+
+// ---- 小さな道具 ----
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const rgb = a => `rgb(${a[0]},${a[1]},${a[2]})`;
+const mixArr = (a, b, t) => a.map((v, i) => Math.round(v + (b[i] - v) * t));
+const WHITE = [255, 255, 255], BLACK = [0, 0, 0];
+const now = () => performance.now() / 1000;
+const rand = (a, b) => a + Math.random() * (b - a);
+
+function blockFill(base, hp, maxhp) {
+  if (maxhp <= 1) return base;
+  if (hp >= maxhp) return mixArr(base, BLACK, Math.min(0.5, 0.14 * (maxhp - 1)));
+  return mixArr(base, WHITE, 0.45 * (1 - hp / maxhp));
+}
+
+/* =====================================================================
+   効果音（昔のゲーム機のような四角い波の音を、その場で作って鳴らす）
+   ===================================================================== */
+const Snd = {
+  // 鳴らしすぎ防止は2つに分けて数える：
+  //   fx  … 壁・バー・発射などの音
+  //   hit … ブロックに当たった音（メロディもこちら）。fx の音に邪魔されず、ちゃんと鳴る
+  ctx: null, fxLast: -1, hitLast: -1, holdUntil: 0, gap: 0.035, hitGap: 0.015, hitEnds: [],
+  SPECS: {
+    launch: [[988, 0.04]],
+    paddle: [[466, 0.07]],
+    wall: [[233, 0.03]],
+    hard: [[1175, 0.025]],
+    miss: [[392, 0.09], [0, 0.02], [311, 0.09], [0, 0.02], [247, 0.09], [0, 0.02], [196, 0.22]],
+    milestone: [[784, 0.06], [0, 0.02], [1047, 0.06], [0, 0.02], [1319, 0.12]],
+    clear: [[523, 0.09], [659, 0.09], [784, 0.09], [1047, 0.09], [0, 0.05], [784, 0.09], [1047, 0.35]],
+  },
+  BLOCK_TONES: [392, 440, 494, 523, 587, 659, 740, 784],
+  IMPORTANT: ["clear", "milestone", "miss", "launch"],
+  ensure() {
+    if (this.ctx) return true;
+    try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return false; }
+    if (!this.ctx) return false;
+    // すべての音はここを通す：たくさん同時に鳴っても大きくなりすぎないように、音量の上限（リミッター）をかける
+    try {
+      const comp = this.ctx.createDynamicsCompressor();
+      comp.threshold.value = -26; comp.knee.value = 6; comp.ratio.value = 20;
+      comp.attack.value = 0.001; comp.release.value = 0.12;
+      this.bus = this.ctx.createGain(); this.bus.gain.value = 1;
+      this.bus.connect(comp); comp.connect(this.ctx.destination);
+    } catch (e) { this.bus = this.ctx.destination; }
+    return true;
+  },
+  ready() {
+    if (!S.soundOn || S.volume <= 0 || !this.ensure()) return false;
+    if (this.ctx.state === "suspended") this.ctx.resume();
+    return true;
+  },
+  out() { return this.bus || this.ctx.destination; },
+  // 今鳴っている音の数（全部まとめて）。多すぎるときは、大事でない音を鳴らさない
+  voiceEnds: [],
+  voiceOk(t0, important) {
+    this.voiceEnds = this.voiceEnds.filter(e => e > t0);
+    return important || this.voiceEnds.length < 6;
+  },
+  tone(f, t, d, vol) {
+    this.voiceEnds.push(t + d + 0.05);
+    const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+    const freq = clamp(f, 8, this.ctx.sampleRate / 2 - 1);
+    o.frequency.value = freq;
+    if (S.soundTone === 1) {
+      // ファミコン風：四角い波（とがった音）
+      o.type = "square";
+      g.gain.setValueAtTime(vol, t); g.gain.setValueAtTime(vol, t + d * 0.85); g.gain.linearRampToValueAtTime(0, t + d);
+      o.connect(g); g.connect(this.out()); o.start(t); o.stop(t + d + 0.01);
+      return;
+    }
+    // やさしい：三角の波＋高い音を少し削る＋ふわっと始まって、すっと消える
+    o.type = "triangle";
+    const lp = this.ctx.createBiquadFilter();
+    lp.type = "lowpass"; lp.frequency.value = Math.min(this.ctx.sampleRate / 2 - 1, Math.max(1200, freq * 3)); lp.Q.value = 0.5;
+    const peak = vol * 1.6, tail = Math.max(0.06, d * 1.4);
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(peak, t + 0.006);
+    g.gain.setTargetAtTime(peak * 0.55, t + 0.006, d * 0.5);
+    g.gain.setTargetAtTime(0, t + d, tail / 4);
+    o.connect(lp); lp.connect(g); g.connect(this.out()); o.start(t); o.stop(t + d + tail + 0.02);
+  },
+  // ブロックに当たった音を鳴らしてよいか（同時に鳴る数は 8 まで）
+  hitOk(t0, important) {
+    this.hitEnds = this.hitEnds.filter(e => e > t0);
+    if (important) return true;
+    return t0 - this.hitLast >= this.hitGap && this.hitEnds.length < 8;
+  },
+  // 1つの高さの音を鳴らす（メロディ用）。鳴らせたら true
+  note(freq, dur, important) {
+    if (!this.ready()) return false;
+    const t0 = this.ctx.currentTime;
+    if (!this.hitOk(t0, important) || !this.voiceOk(t0, important)) return false;
+    this.hitLast = t0; this.hitEnds.push(t0 + dur);
+    this.tone(freq, t0, dur, 0.3 * S.volume / 100);
+    return true;
+  },
+  play(name, rowFrac) {
+    if (G.dry) return false;
+    if (!this.ready()) return false;
+    const t0 = this.ctx.currentTime;
+    let notes;
+    if (name === "block") {
+      const k = rowFrac == null ? 0 : Math.round((1 - rowFrac) * (this.BLOCK_TONES.length - 1));
+      notes = [[this.BLOCK_TONES[clamp(k, 0, this.BLOCK_TONES.length - 1)], 0.05]];
+    } else notes = this.SPECS[name];
+    if (!notes) return false;
+    const length = notes.reduce((s, n) => s + n[1], 0);
+    if (!this.voiceOk(t0, this.IMPORTANT.includes(name))) return false;
+    if (name === "block" || name === "hard") {
+      if (!this.hitOk(t0, false)) return false;
+      this.hitLast = t0; this.hitEnds.push(t0 + length);
+    } else if (this.IMPORTANT.includes(name)) {
+      this.holdUntil = t0 + length; this.fxLast = t0;
+    } else {
+      if (t0 < this.holdUntil || t0 - this.fxLast < this.gap) return false;  // 鳴らしすぎ防止
+      this.fxLast = t0;
+    }
+    const vol = 0.3 * S.volume / 100;
+    let t = t0;
+    for (const [f, d] of notes) { if (f > 0) this.tone(f, t, d, vol); t += d; }
+    return true;
+  },
+};
+
+/* =====================================================================
+   画面・状態
+   ===================================================================== */
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+const layer = document.createElement("canvas");   // ブロックと壁だけを描いておく下書き用（速くするため）
+const lctx = layer.getContext("2d");
+
+const G = {
+  W: 0, H: 0, dpr: 1, ix: 0, iy: 0, aw: 0, ah: 0, paddleY: 0,
+  state: "title",          // title / edit / play / clear
+  grid: [], edges: new Map(), wallCells: new Map(), wallEdges: new Map(),
+  total: 0, opened: 0, balls: [], particles: [], items: [],
+  px: 0, aim: 12, launchedOnce: false, pierce: false, paused: false, respawnAt: 0,
+  milestonesDone: new Set(), roundId: 0, flashUntil: 0,
+  menu: null, menuIndex: 0, help: false,
+  toast: null, bigToast: null, pending: {},
+  mouseX: null, mouseY: 0, held: new Set(),
+  titleIndex: 16, titleScroll: 0, titleVis: 99, inputBuf: null, rects: [],
+  editTool: 0, drag: null, hover: null,
+  undo: [], redo: [], suppressUndo: false, melodyIndex: 0, modal: false,
+  hold: null, keyHold: { key: null, t0: 0, last: 0 }, previewJob: null,
+};
+
+function resize() {
+  G.dpr = window.devicePixelRatio || 1;
+  G.W = Math.max(50, window.innerWidth); G.H = Math.max(50, window.innerHeight);
+  for (const c of [cv, layer]) { c.width = Math.round(G.W * G.dpr); c.height = Math.round(G.H * G.dpr); }
+  cv.style.width = G.W + "px"; cv.style.height = G.H + "px";
+  ctx.setTransform(G.dpr, 0, 0, G.dpr, 0, 0);
+  lctx.setTransform(G.dpr, 0, 0, G.dpr, 0, 0);
+  const oldIx = G.ix;
+  relayout();
+  if (G.state === "play" || G.state === "clear") {
+    // ゲーム中は、壊れ具合を残したまま真ん中へずらす
+    const dx = G.ix - oldIx;
+    for (const row of G.grid) for (const b of row) if (b) { b.x0 += dx; b.x1 += dx; }
+    for (const b of G.edges.values()) { b.x0 += dx; b.x1 += dx; }
+    for (const b of G.balls) b.x = clamp(b.x + dx, S.ballR, G.W - S.ballR);
+    redrawLayer();
+  } else buildBlocks();
+}
+
+function relayout() {
+  G.aw = S.cols * S.cw; G.ah = S.rows * S.ch;
+  G.ix = Math.floor((G.W - G.aw) / 2); G.iy = S.topMargin;
+  // バーは「ブロックのすぐ下 ＋ ブロックとバーの間」の位置。画面が足りないときは一番下
+  G.paddleY = Math.max(G.iy + 20, Math.min(G.H - S.paddleH - 12, G.iy + G.ah + S.lane));
+  G.px = clamp(G.px || G.W / 2, 0, G.W);
+}
+// ゲームの中身がちょうど収まる大きさ（OBS のブラウザソースをこの大きさにすると余白がなくなる）
+function recommendedSize() {
+  return [Math.max(G.aw + 2 * S.sidePad + 4, 120), S.topMargin + G.ah + S.lane + S.paddleH + 12];
+}
+const fits = () => G.aw + 2 * S.sidePad <= G.W && G.iy + G.ah + S.lane + S.paddleH + 12 <= G.H;
+// 玉が跳ね返る左右の端（ブロックの幅 か 画面の端）
+// 「ブロックの幅」のときも、壁とブロックの間には「壁とブロックの間（左右）」のすき間を空ける
+const leftWall = () => S.bounceArea === 0 ? Math.max(0, G.ix - S.sidePad) : 0;
+const rightWall = () => S.bounceArea === 0 ? Math.min(G.W, G.ix + G.aw + S.sidePad) : G.W;
+const ballSpeed = () => S.baseSpeed * S.speed / 100;
+const paddleW = () => S.paddleW * S.paddleLenMul;
+
+/* =====================================================================
+   ブロック・壁
+   ===================================================================== */
+// 線の壁のキー： "h,段,列" = その段の上の横線 / "v,段,列" = その列の左の縦線
+function edgeOk(k) {
+  const [t, r, c] = k.split(","); const R = +r, C = +c;
+  if (t === "h") return R >= 0 && R <= S.rows && C >= 0 && C < S.cols;
+  return R >= 0 && R < S.rows && C >= 0 && C <= S.cols;
+}
+function edgeRect(k) {
+  const [t, r, c] = k.split(","); const R = +r, C = +c, h = S.lineW / 2;
+  if (t === "h") { const y = G.iy + R * S.ch, x0 = G.ix + C * S.cw; return [x0, y - h, x0 + S.cw, y + h]; }
+  const x = G.ix + C * S.cw, y0 = G.iy + R * S.ch; return [x - h, y0, x + h, y0 + S.ch];
+}
+
+function computeWalls() {
+  const shape = WALL_SHAPES[S.wallShape];
+  const cells = new Map(), edges = new Map();
+  if (shape === "なし") return { cells, edges };
+  if (shape === "手で置く") {
+    for (const [k, v] of Object.entries(S.customWalls)) {
+      const [r, c] = k.split(",").map(Number);
+      if (r >= 0 && r < S.rows && c >= 0 && c < S.cols) cells.set(k, v);
+    }
+    for (const [k, v] of Object.entries(S.customEdges)) if (edgeOk(k)) edges.set(k, v);
+    return { cells, edges };
+  }
+  const kind = PRESET_WALL[S.presetWall] === "壊せる" ? "break" : "fixed";
+  const kw = Math.max(1, Math.round(S.cols * S.wallSize / 100)), kh = Math.max(1, Math.round(S.rows * S.wallSize / 100));
+  const c0 = Math.floor((S.cols - kw) / 2), r0 = Math.floor((S.rows - kh) / 2);
+  const c1 = c0 + kw - 1, r1 = r0 + kh - 1;
+  const gap = Math.max(2, Math.floor(kw / 4)), g0 = c0 + Math.floor((kw - gap) / 2);
+  const inGap = c => c >= g0 && c < g0 + gap;
+  if (WALL_KINDS[S.wallKind] === "すき間に線") {
+    const add = k => { if (edgeOk(k)) edges.set(k, kind); };
+    if (shape !== "なし") for (let c = c0; c <= c1; c++) add(`h,${r1 + 1},${c}`);
+    if (shape === "コの字" || shape === "囲む（上にすき間）")
+      for (let r = r0; r <= r1; r++) { add(`v,${r},${c0}`); add(`v,${r},${c1 + 1}`); }
+    if (shape === "囲む（上にすき間）") for (let c = c0; c <= c1; c++) if (!inGap(c)) add(`h,${r0},${c}`);
+    return { cells, edges };
+  }
+  const L = c0 - 1, R = c1 + 1, T = r0 - 1, B = r1 + 1;
+  const add = (r, c) => { if (r >= 0 && r < S.rows && c >= 0 && c < S.cols) cells.set(`${r},${c}`, kind); };
+  for (let c = L; c <= R; c++) add(B, c);
+  if (shape === "コの字" || shape === "囲む（上にすき間）") for (let r = r0; r <= B; r++) { add(r, L); add(r, R); }
+  if (shape === "囲む（上にすき間）") { for (let c = L; c <= R; c++) if (!inGap(c)) add(T, c); add(T, L); add(T, R); }
+  return { cells, edges };
+}
+
+function wallStyle(kind) {
+  return kind === "break" ? { color: S.breakColor, hp: S.breakHp, breakable: true }
+                          : { color: S.wallColor, hp: 1, breakable: false };
+}
+
+function makeCell(r, c, wallKind) {
+  const x0 = G.ix + c * S.cw, y0 = G.iy + r * S.ch;
+  let b;
+  if (!wallKind && S.customHp[`${r},${c}`] === 0) { G.grid[r][c] = null; return null; }   // 「ブロックを消す」で消したマス
+  if (wallKind) {
+    const st = wallStyle(wallKind);
+    b = { x0, y0, x1: x0 + S.cw, y1: y0 + S.ch, hp: st.hp, maxhp: st.hp, color: st.color, wall: true,
+          breakable: st.breakable, key: `${r},${c}` };
+  } else {
+    const t = r / Math.max(1, S.rows - 1);
+    const base = mixArr(S.topColor, S.bottomColor, t);
+    const hp = S.customHp[`${r},${c}`] || Math.round(S.hpTop + (S.hpBottom - S.hpTop) * t);
+    b = { x0, y0, x1: x0 + S.cw, y1: y0 + S.ch, hp, maxhp: hp, color: base, wall: false };
+  }
+  G.grid[r][c] = b;
+  return b;
+}
+
+function buildBlocks() {
+  relayout();
+  const w = computeWalls();
+  G.wallCells = w.cells; G.wallEdges = w.edges;
+  G.grid = [];
+  let count = 0;
+  for (let r = 0; r < S.rows; r++) {
+    G.grid.push(new Array(S.cols).fill(null));
+    for (let c = 0; c < S.cols; c++) { const m = makeCell(r, c, G.wallCells.get(`${r},${c}`)); if (m && !m.wall) count++; }
+  }
+  G.total = count; G.opened = 0;
+  G.edges = new Map();
+  for (const [k, kind] of G.wallEdges) {
+    const [x0, y0, x1, y1] = edgeRect(k), st = wallStyle(kind);
+    G.edges.set(k, { x0, y0, x1, y1, hp: st.hp, maxhp: st.hp, color: st.color, wall: true, breakable: st.breakable, key: k });
+  }
+  redrawLayer();
+}
+
+// ---- 下書き（layer）への描画 ----
+function paintCell(r, c) {
+  const x = G.ix + c * S.cw, y = G.iy + r * S.ch;
+  lctx.clearRect(x, y, S.cw, S.ch);
+  const b = G.grid[r] && G.grid[r][c];
+  if (b) {
+    if (b.wall) {
+      lctx.fillStyle = rgb(b.hpColor || b.color); lctx.fillRect(x, y, S.cw, S.ch);
+      lctx.strokeStyle = "#3C4048"; lctx.lineWidth = Math.min(2, S.cw / 4, S.ch / 4);
+      lctx.strokeRect(x + 1, y + 1, S.cw - 2, S.ch - 2);
+    } else {
+      lctx.fillStyle = rgb(blockFill(b.color, b.hp, b.maxhp)); lctx.fillRect(x, y, S.cw, S.ch);
+      if (S.cw >= 4 && S.ch >= 4) {
+        lctx.strokeStyle = S.edgeColor; lctx.lineWidth = 1;
+        lctx.strokeRect(x + 0.5, y + 0.5, S.cw - 1, S.ch - 1);
+      }
+    }
+  }
+  // このマスのまわりの線の壁を描き直す
+  for (const k of [`h,${r},${c}`, `h,${r + 1},${c}`, `v,${r},${c}`, `v,${r},${c + 1}`]) {
+    const e = G.edges.get(k); if (e) paintEdge(e);
+  }
+}
+function paintEdge(e) {
+  lctx.fillStyle = rgb(e.hpColor || e.color); lctx.fillRect(e.x0, e.y0, e.x1 - e.x0, e.y1 - e.y0);
+  lctx.strokeStyle = "#3C4048"; lctx.lineWidth = 1;
+  lctx.strokeRect(e.x0 + 0.5, e.y0 + 0.5, e.x1 - e.x0 - 1, e.y1 - e.y0 - 1);
+}
+function redrawLayer() {
+  lctx.clearRect(0, 0, G.W, G.H);
+  for (let r = 0; r < G.grid.length; r++) for (let c = 0; c < S.cols; c++) {
+    const b = G.grid[r][c]; if (!b) continue;
+    const x = b.x0, y = b.y0;
+    if (b.wall) {
+      lctx.fillStyle = rgb(b.hpColor || b.color); lctx.fillRect(x, y, S.cw, S.ch);
+      lctx.strokeStyle = "#3C4048"; lctx.lineWidth = Math.min(2, S.cw / 4, S.ch / 4);
+      lctx.strokeRect(x + 1, y + 1, S.cw - 2, S.ch - 2);
+    } else {
+      lctx.fillStyle = rgb(blockFill(b.color, b.hp, b.maxhp)); lctx.fillRect(x, y, S.cw, S.ch);
+      if (S.cw >= 4 && S.ch >= 4) {
+        lctx.strokeStyle = S.edgeColor; lctx.lineWidth = 1; lctx.strokeRect(x + 0.5, y + 0.5, S.cw - 1, S.ch - 1);
+      }
+    }
+  }
+  for (const e of G.edges.values()) paintEdge(e);
+}
+
+/* =====================================================================
+   1回分の準備・発射
+   ===================================================================== */
+function newRound(toTitle) {
+  G.roundId++;
+  G.balls = []; G.particles = []; G.items = [];
+  G.state = toTitle ? "title" : "play";
+  G.paused = false; G.respawnAt = 0; G.launchedOnce = false; G.flashUntil = 0;
+  G.milestonesDone = new Set(); G.bigToast = null; G.drag = null; G.melodyIndex = 0;
+  if (toTitle) G.titleIndex = TITLE_ROWS.length;   // 最初は「スタート」を選んだ状態
+  stopHold();
+  buildBlocks();
+  if (!toTitle) addStuckBall();
+}
+
+function addStuckBall() {
+  G.balls.push({ x: G.px, y: G.paddleY - S.ballR - 1, vx: 0, vy: 0, stuck: true });
+}
+
+function newBall(x, y, deg) {
+  if (G.balls.length >= S.maxBalls) return null;
+  const a = deg * Math.PI / 180, sp = ballSpeed();
+  const b = { x, y, vx: sp * Math.sin(a), vy: -sp * Math.cos(a), stuck: false };
+  normalize(b); G.balls.push(b);
+  return b;
+}
+
+function launch() {
+  if (G.state !== "play") return;
+  const stuck = G.balls.filter(b => b.stuck);
+  if (!stuck.length) return;
+  const a = G.aim * Math.PI / 180, sp = ballSpeed();
+  for (const b of stuck) { b.stuck = false; b.vx = sp * Math.sin(a); b.vy = -sp * Math.cos(a); b.acc = 0; b.loop = 0; }
+  G.launchedOnce = true;
+  Snd.play("launch");
+}
+
+function addBall() {
+  if (G.state !== "play") return;
+  if (G.balls.length >= S.maxBalls) { toast(`ボールは最大 ${S.maxBalls} 個までです`); return; }
+  newBall(G.px, G.paddleY - S.ballR - 1, rand(-50, 50));
+  G.respawnAt = 0; G.launchedOnce = true;
+  Snd.play("launch");
+  toast(`ボール ${G.balls.length} 個`);
+}
+
+function normalize(b) {
+  const sp = ballSpeed();
+  if (Math.abs(b.vy) < 0.22 * sp) b.vy = Math.sign(b.vy || -1) * 0.22 * sp;
+  // 真上・真下だけに動き続けると、細い通り道で上下に往復して出てこられなくなるので、少しだけ横にも動かす
+  if (Math.abs(b.vx) < 0.12 * sp) b.vx = (b.vx > 0 ? 1 : b.vx < 0 ? -1 : (Math.random() < 0.5 ? -1 : 1)) * 0.12 * sp;
+  const m = Math.hypot(b.vx, b.vy) || 1;
+  b.vx *= sp / m; b.vy *= sp / m;
+}
+
+/* =====================================================================
+   毎フレームの動き
+   ===================================================================== */
+function update(dt) {
+  // バー
+  const pw = paddleW();
+  let d = 0;
+  if (G.held.has("arrowleft") || G.held.has("a")) d -= 1;
+  if (G.held.has("arrowright") || G.held.has("d")) d += 1;
+  if (d) { G.px += d * S.paddleSpeed * (G.held.has("shift") ? 2 : 1) * dt; G.mouseX = null; }
+  else if (S.mouseOn && G.mouseX !== null) G.px += (G.mouseX - G.px) * Math.min(1, dt * 25);
+  // バーは壁（枠の線）をはみ出して動ける。真ん中が壁の位置まで行ける
+  G.px = clamp(G.px, leftWall(), rightWall());
+  // 発射の角度
+  if (G.held.has("z")) G.aim = Math.max(-65, G.aim - 80 * dt);
+  if (G.held.has("x")) G.aim = Math.min(65, G.aim + 80 * dt);
+
+  for (const b of G.balls) {
+    if (b.stuck) { b.x = G.px; b.y = G.paddleY - S.ballR - 1; }
+    else { stepBall(b, dt); if (G.state !== "play") return; }
+  }
+  G.balls = G.balls.filter(b => !b.dead);
+  if (!G.balls.length) {
+    const t = now();
+    if (!G.respawnAt) { G.respawnAt = t + 0.7; Snd.play("miss"); }
+    else if (t >= G.respawnAt) { G.respawnAt = 0; addStuckBall(); }
+  }
+  updateItems(dt);
+  const moving = G.balls.reduce((n, b) => n + (b.stuck ? 0 : 1), 0);
+  Snd.gap = moving <= 1 ? 0.035 : Math.min(0.15, 0.04 + 0.015 * moving);
+  Snd.hitGap = moving <= 2 ? 0.015 : Math.min(0.06, 0.01 + 0.004 * moving);
+}
+
+// 1回に進む長さ：壁の真ん中を飛び越えないよう「薄い物の半分＋玉の半径」より短くする（すり抜け防止）
+// いつも同じ長さで進めるので、発射前のガイド線（同じ計算でためしに飛ばす）と、実際の動きが一致する
+function stepLength() {
+  const thin = Math.min(S.cw, S.ch, S.paddleH, G.edges.size ? S.lineW : 1e6);
+  return Math.max(1, 0.9 * (thin / 2 + S.ballR));
+}
+// 玉を stepLength だけ進めて、壁・バー・ブロックとの当たりを調べる。落ちたら false
+function moveStep(b, len) {
+  const r = S.ballR, sp = ballSpeed(), h = len / sp;
+  const px = b.x, py = b.y;   // 動く前の位置（どちら側から当たったかを決めるのに使う）
+  b.x += b.vx * h; b.y += b.vy * h;
+  let bounced = false;
+  const L = leftWall(), R = rightWall();
+  if (b.x < L + r) { b.x = L + r; b.vx = Math.abs(b.vx); bounced = true; }
+  else if (b.x > R - r) { b.x = R - r; b.vx = -Math.abs(b.vx); bounced = true; }
+  if (b.y < r) { b.y = r; b.vy = Math.abs(b.vy); bounced = true; }
+  if (bounced) { normalize(b); Snd.play("wall"); }
+  // バー
+  const pw = paddleW();
+  if (!G.dry && b.vy > 0 && b.y >= G.paddleY - r && b.y <= G.paddleY + S.paddleH &&
+      b.x >= G.px - pw / 2 - r && b.x <= G.px + pw / 2 + r) {
+    const rel = clamp((b.x - G.px) / (pw / 2), -1, 1), a = rel * S.paddleAngle * Math.PI / 180;
+    b.vx = sp * Math.sin(a); b.vy = -sp * Math.cos(a); b.y = G.paddleY - r;
+    normalize(b); b.loop = 0;
+    Snd.play("paddle");
+  }
+  collideBlocks(b, px, py);
+  if (b.y - r > Math.min(G.H, G.paddleY + S.paddleH + 60)) { b.dead = true; return false; }  // バーより下に落ちた
+  return true;
+}
+function stepBall(b, dt) {
+  const len = stepLength();
+  b.acc = (b.acc || 0) + ballSpeed() * dt;
+  let guard = 0;
+  while (b.acc >= len && guard++ < 5000) {
+    b.acc -= len;
+    if (!moveStep(b, len)) return;
+    if (G.state !== "play") return;
+  }
+}
+
+function collideBlocks(b, px, py) {
+  const r = S.ballR, lw = S.lineW;
+  if (b.y - r > G.iy + G.ah + lw || b.y + r < G.iy - lw || b.x - r > G.ix + G.aw + lw || b.x + r < G.ix - lw) return;
+  const c0 = Math.max(0, Math.floor((b.x - r - G.ix) / S.cw)), c1 = Math.min(S.cols - 1, Math.floor((b.x + r - G.ix) / S.cw));
+  const r0 = Math.max(0, Math.floor((b.y - r - G.iy) / S.ch)), r1 = Math.min(S.rows - 1, Math.floor((b.y + r - G.iy) / S.ch));
+  const hits = [];
+  const test = (blk, ri, ci) => {
+    const nx = clamp(b.x, blk.x0, blk.x1), ny = clamp(b.y, blk.y0, blk.y1);
+    const dx = b.x - nx, dy = b.y - ny, d2 = dx * dx + dy * dy;
+    if (d2 > r * r) return;
+    // ふつうのブロックは、離れていく途中の重なりは数えない（1回の当たりで2回壊れないように）
+    // 壁は数える（当たったら外へ押し戻すので、すり抜けない）
+    if (!blk.wall && d2 > 0 && dx * b.vx + dy * b.vy >= 0) return;
+    hits.push({ d2, ri, ci, blk, dx, dy });
+  };
+  for (let ri = r0; ri <= r1; ri++) for (let ci = c0; ci <= c1; ci++) {
+    const blk = G.grid[ri][ci]; if (blk) test(blk, ri, ci);
+  }
+  if (G.edges.size) {
+    const er0 = Math.max(0, Math.floor((b.y - r - lw - G.iy) / S.ch)), er1 = Math.min(S.rows, Math.floor((b.y + r + lw - G.iy) / S.ch) + 1);
+    const ec0 = Math.max(0, Math.floor((b.x - r - lw - G.ix) / S.cw)), ec1 = Math.min(S.cols, Math.floor((b.x + r + lw - G.ix) / S.cw) + 1);
+    for (let rr = er0; rr <= er1; rr++) for (let cc = ec0; cc <= ec1; cc++) for (const t of ["h", "v"]) {
+      const e = G.edges.get(`${t},${rr},${cc}`); if (e) test(e, -1, -1);
+    }
+  }
+  if (!hits.length) return;
+  hits.sort((a, c) => a.d2 - c.d2);
+  // 壁を最優先：壁に触れていたら、ブロックより先に壁で跳ね返す（すり抜け防止）
+  const w = hits.find(h => h.blk.wall);
+  if (w) {
+    if (G.pierce) for (const h of hits) if (!h.blk.wall && h.d2 <= w.d2) { damage(h.ri, h.ci); if (G.state !== "play") return; }
+    bounceOff(b, w.blk, w.dx, w.dy, px, py, w.ri, w.ci); normalize(b); hitWall(w.blk);
+    unstick(b);
+    return;
+  }
+  if (G.pierce) {
+    // 貫通ボール：ブロックは突き抜けて壊す
+    for (const h of hits) { damage(h.ri, h.ci); if (G.state !== "play") return; }
+    return;
+  }
+  const h = hits[0];   // 普通のブロック崩しと同じく、1回の当たりで一番近い1個だけ
+  bounceOff(b, h.blk, h.dx, h.dy, px, py, h.ri, h.ci); normalize(b);
+  b.loop = 0;
+  damage(h.ri, h.ci);
+}
+
+// 角に当たったとき、その角の先にブロックや壁がつながっているか調べる
+//   sideH = 横どなり（角の左右側）がふさがっている → 上か下の平らな面として扱う
+//   sideV = 縦どなり（角の上下側）がふさがっている → 左か右の平らな面として扱う
+function cornerNeighbors(blk, ri, ci, sx, sy) {
+  const cellFilled = (r, c) => r >= 0 && r < S.rows && c >= 0 && c < S.cols && !!G.grid[r][c];
+  if (ri !== undefined && ri >= 0) return [cellFilled(ri, ci + sx), cellFilled(ri + sy, ci)];
+  const parts = (blk.key || "").split(",");
+  if (parts.length === 3) {   // 線の壁：まっすぐ続く線があれば平らな面
+    const [t, r, c] = [parts[0], +parts[1], +parts[2]];
+    if (t === "h") return [G.edges.has(`h,${r},${c + sx}`), false];
+    return [false, G.edges.has(`v,${r + sy},${c}`)];
+  }
+  if (parts.length === 2) return [cellFilled(+parts[0], +parts[1] + sx), cellFilled(+parts[0] + sy, +parts[1])];
+  return [false, false];
+}
+// ほかのブロック・壁とつながっているか（上下左右のどこかにある）。ぽつんと1個だけのときは false
+function isConnected(blk, ri, ci) {
+  const cellFilled = (r, c) => r >= 0 && r < S.rows && c >= 0 && c < S.cols && !!G.grid[r][c];
+  const parts = (blk.key || "").split(",");
+  if (ri === undefined || ri < 0) {
+    if (parts.length === 2) { ri = +parts[0]; ci = +parts[1]; }
+    else if (parts.length === 3) {   // 線：両はしの点に、ほかの線がつながっているか
+      const [t, r, c] = [parts[0], +parts[1], +parts[2]];
+      const ends = t === "h" ? [[r, c], [r, c + 1]] : [[r, c], [r + 1, c]];
+      return ends.some(([vr, vc]) => [`h,${vr},${vc - 1}`, `h,${vr},${vc}`, `v,${vr - 1},${vc}`, `v,${vr},${vc}`]
+        .some(k => k !== blk.key && G.edges.has(k)));
+    } else return false;
+  }
+  return cellFilled(ri - 1, ci) || cellFilled(ri + 1, ci) || cellFilled(ri, ci - 1) || cellFilled(ri, ci + 1);
+}
+// 壊れない壁の間で同じ跳ね返りを繰り返していたら（ブロックにもバーにも当たらない）、向きを少し変えて抜け出させる
+function unstick(b) {
+  if (G.dry) return;
+  b.loop = (b.loop || 0) + 1;
+  if (b.loop < 24) return;
+  b.loop = 0;
+  const a = (Math.random() < 0.5 ? -1 : 1) * (0.25 + Math.random() * 0.35);   // 約15〜35度
+  const c = Math.cos(a), s = Math.sin(a), vx = b.vx, vy = b.vy;
+  b.vx = vx * c - vy * s; b.vy = vx * s + vy * c;
+  normalize(b);
+}
+function bounceOff(b, blk, dx, dy, px, py, ri, ci) {
+  // 動く前の位置（px, py）で、どの面から当たったかを決める（細い線の壁でも向きを間違えない）
+  if (px === undefined) { px = b.x; py = b.y; }
+  const r = S.ballR;
+  const inX = px >= blk.x0 && px <= blk.x1, inY = py >= blk.y0 && py <= blk.y1;
+  if (!inX && inY) {          // 左か右の面
+    const s = px < blk.x0 ? -1 : 1;
+    b.vx = s * Math.abs(b.vx);
+    if (blk.wall) b.x = s < 0 ? blk.x0 - r - 0.01 : blk.x1 + r + 0.01;
+  } else if (inX && !inY) {   // 上か下の面
+    const s = py < blk.y0 ? -1 : 1;
+    b.vy = s * Math.abs(b.vy);
+    if (blk.wall) b.y = s < 0 ? blk.y0 - r - 0.01 : blk.y1 + r + 0.01;
+  } else if (!inX && !inY && (() => {
+    // 角だけど、となりにブロック・壁がつながっていれば、平らな面として跳ね返す
+    const sx = px < blk.x0 ? -1 : 1, sy = py < blk.y0 ? -1 : 1;
+    let [sideH, sideV] = cornerNeighbors(blk, ri, ci, sx, sy);
+    if (!sideH && !sideV) {
+      // 角の先には何もないが、ほかとつながっているブロック・壁：平らな面として、近い方の面で跳ね返す（角度は変えない）
+      if (!isConnected(blk, ri, ci)) return false;   // ぽつんと1個だけ → 角の反射（急な角度）
+      const ox = px < blk.x0 ? blk.x0 - px : px - blk.x1, oy = py < blk.y0 ? blk.y0 - py : py - blk.y1;
+      if (oy >= ox) sideH = true; else sideV = true;
+    }
+    if (sideH) { b.vy = sy * Math.abs(b.vy); if (blk.wall) b.y = sy < 0 ? blk.y0 - r - 0.01 : blk.y1 + r + 0.01; }
+    if (sideV) { b.vx = sx * Math.abs(b.vx); if (blk.wall) b.x = sx < 0 ? blk.x0 - r - 0.01 : blk.x1 + r + 0.01; }
+    return true;
+  })()) {
+    // （上で処理ずみ）
+  } else if (!inX && !inY) {
+    // 角（どこにもつながっていない）：角から玉への向きに反射し、さらにその向きへ押し出して急な角度にする
+    const cxn = clamp(px, blk.x0, blk.x1), cyn = clamp(py, blk.y0, blk.y1);
+    let nx = px - cxn, ny = py - cyn; const d = Math.hypot(nx, ny) || 1; nx /= d; ny /= d;
+    const dot = b.vx * nx + b.vy * ny;
+    if (dot < 0) { b.vx -= 2 * dot * nx; b.vy -= 2 * dot * ny; }
+    const sp = Math.hypot(b.vx, b.vy) || 1;
+    b.vx += nx * sp * S.cornerKick; b.vy += ny * sp * S.cornerKick;
+    if (blk.wall) { b.x = cxn + nx * (r + 0.01); b.y = cyn + ny * (r + 0.01); }
+  } else {                    // 動く前から重なっていた（めったにない）：来た向きに戻す
+    b.vx = -b.vx; b.vy = -b.vy;
+  }
+}
+
+function damage(ri, ci, force) {
+  if (G.dry) { if (!G.dry.hit) G.dry.hit = { ri, ci }; return; }   // ガイド線の試し飛ばし中は壊さない
+  const blk = G.grid[ri] && G.grid[ri][ci];
+  if (!blk || blk.wall) return;
+  blk.hp = force ? 0 : blk.hp - 1;
+  if (blk.hp > 0) { paintCell(ri, ci); playHitSound(ri / Math.max(1, S.rows - 1), true); return; }
+  G.grid[ri][ci] = null; G.opened++;
+  paintCell(ri, ci);
+  if (S.debris) spawnDebris(blk, 4);
+  playHitSound(ri / Math.max(1, S.rows - 1), false);
+  checkMilestone();
+  maybeDrop(blk);
+  if (G.opened >= G.total) finale();
+}
+
+function hitWall(blk) {
+  if (G.dry) return;
+  if (!blk.breakable) { Snd.play("wall"); return; }
+  blk.hp--;
+  if (blk.hp > 0) {
+    blk.hpColor = mixArr(blk.color, WHITE, 0.6 * (1 - blk.hp / blk.maxhp));
+    repaintWall(blk); Snd.play("wall"); return;
+  }
+  const k = blk.key;
+  if (k.split(",").length === 3) { G.edges.delete(k); G.wallEdges.delete(k); redrawLayer(); }
+  else {
+    const [r, c] = k.split(",").map(Number);
+    if (G.grid[r][c] === blk) G.grid[r][c] = null;
+    G.wallCells.delete(k); paintCell(r, c);
+  }
+  if (S.debris) spawnDebris(blk, 3);
+  Snd.play("hard");
+}
+function repaintWall(blk) {
+  const parts = blk.key.split(",");
+  if (parts.length === 3) paintEdge(blk);
+  else paintCell(+parts[0], +parts[1]);
+}
+
+function openRandom() {
+  if (G.state !== "play") return;
+  const alive = [];
+  for (let r = 0; r < S.rows; r++) for (let c = 0; c < S.cols; c++) { const b = G.grid[r][c]; if (b && !b.wall) alive.push([r, c]); }
+  if (alive.length) { const [r, c] = alive[Math.floor(Math.random() * alive.length)]; damage(r, c, true); }
+}
+
+function checkMilestone() {
+  if (!G.total || G.opened >= G.total) return;
+  const pct = Math.floor(G.opened * 100 / G.total);
+  const newly = [25, 50, 75].filter(m => pct >= m && !G.milestonesDone.has(m));
+  if (!newly.length) return;
+  newly.forEach(m => G.milestonesDone.add(m));
+  if (S.milestones) { bigToast(`${Math.max(...newly)}% 公開！`); Snd.play("milestone"); }
+}
+
+/* ---- アイテム（取るとボールが増える） ---- */
+const ITEM_STYLE = { "×2": "#3DA5FF", "×3": "#B45CFF", "+3": "#FF8A2A" };
+function maybeDrop(blk) {
+  if (G.state !== "play" || S.itemRate <= 0 || !S.itemKinds.length) return;
+  if (Math.random() * 100 >= S.itemRate) return;
+  const kind = S.itemKinds[Math.floor(Math.random() * S.itemKinds.length)];
+  G.items.push({ kind, x: (blk.x0 + blk.x1) / 2, y: (blk.y0 + blk.y1) / 2, w: 20, h: 9 });
+}
+function updateItems(dt) {
+  if (!G.items.length) return;
+  const pw = paddleW(), keep = [];
+  for (const it of G.items) {
+    it.y += 170 * dt;
+    if (it.y + it.h >= G.paddleY && it.y - it.h <= G.paddleY + S.paddleH &&
+        it.x >= G.px - pw / 2 - it.w && it.x <= G.px + pw / 2 + it.w) { useItem(it.kind); continue; }
+    if (it.y - it.h > Math.min(G.H, G.paddleY + 80)) continue;
+    keep.push(it);
+  }
+  G.items = keep;
+}
+function useItem(kind) {
+  const before = G.balls.length;
+  if (kind === "×2" || kind === "×3") {
+    const n = kind === "×2" ? 2 : 3;
+    if (!G.balls.some(b => !b.stuck)) launch();
+    for (const b of G.balls.filter(b => !b.stuck)) {
+      const base = Math.atan2(b.vx, -b.vy) * 180 / Math.PI;
+      for (let k = 1; k < n; k++) {
+        const off = 15 * Math.floor((k + 1) / 2) * (k % 2 ? 1 : -1);
+        if (!newBall(b.x, b.y, base + off)) break;
+      }
+    }
+  } else if (kind === "+3") {
+    for (const a of [-30, 0, 30]) newBall(G.px, G.paddleY - S.ballR - 1, a);
+  }
+  G.respawnAt = 0; G.launchedOnce = true;
+  Snd.play("milestone");
+  toast(G.balls.length > before ? `${kind}！ ボール ${G.balls.length} 個` : `${kind}！（ボールはもう最大の ${S.maxBalls} 個です）`, 1.5, true);
+}
+
+/* ---- 破片・紙吹雪 ---- */
+function spawnDebris(blk, count) {
+  if (G.particles.length > 160) return;
+  if (G.particles.length > 80) count = 1;
+  const cx = (blk.x0 + blk.x1) / 2, cy = (blk.y0 + blk.y1) / 2, k = S.debrisScale, spd = 0.4 + 0.6 * Math.min(k, 1);
+  for (let i = 0; i < count; i++) {
+    G.particles.push({ x: cx, y: cy, vx: rand(-170, 170) * spd, vy: rand(-260, 40) * spd, g: 900, life: rand(0.3, 0.6),
+                       s: Math.max(0.8, rand(3, 7) * k), color: rgb(blk.hpColor || blk.color), w: 1 });
+  }
+}
+function updateParticles(dt) {
+  for (const p of G.particles) { p.vy += p.g * dt; p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
+  G.particles = G.particles.filter(p => p.life > 0 && p.y < G.H + 20);
+}
+
+/* ---- お披露目 ---- */
+function finale() {
+  if (G.state !== "play") return;
+  // 終わったら、落ちている物（玉・アイテム・破片）はすぐ消す
+  G.state = "clear"; G.paused = false; G.balls = []; G.items = []; G.particles = [];
+  G.edges = new Map(); G.wallEdges = new Map(); redrawLayer();
+  const rows = [];
+  for (let r = S.rows - 1; r >= 0; r--) {
+    const cells = []; for (let c = 0; c < S.cols; c++) if (G.grid[r][c]) cells.push(c);
+    if (cells.length) rows.push([r, cells]);
+  }
+  const rid = G.roundId;
+  if (!rows.length) { celebrate(rid); return; }
+  const step = Math.max(25, Math.min(70, Math.floor(1400 / rows.length)));
+  rows.forEach(([r, cells], k) => setTimeout(() => popRow(rid, r, cells), k * step));
+  setTimeout(() => celebrate(rid), rows.length * step + 250);
+}
+function popRow(rid, r, cells) {
+  if (rid !== G.roundId) return;
+  for (const c of cells) {
+    const b = G.grid[r][c]; if (!b) continue;
+    G.grid[r][c] = null; if (!b.wall) G.opened++;
+    paintCell(r, c);
+  }
+  Snd.play("block", r / Math.max(1, S.rows - 1));
+}
+function celebrate(rid) {
+  if (rid !== G.roundId) return;
+  G.opened = G.total; G.bigToast = null;
+  Snd.play("clear");
+  if (S.flash) G.flashUntil = now() + 0.09;
+  G.particles = [];
+  if (!S.confetti) return;
+  const colors = ["#FF5FA2", "#FFD34E", "#6EE7FF", "#9B7BFF", "#7CFF8A", "#FFFFFF", "#FF8A4C"];
+  for (let i = 0; i < 170; i++) {
+    G.particles.push({ x: rand(0, G.W), y: rand(-G.H * 0.6, -10), vx: rand(-60, 60), vy: rand(80, 220), g: 120,
+                       life: rand(4, 6.5), s: rand(2.5, 5), w: 1.6, color: colors[i % colors.length] });
+  }
+}
+
+/* ---- 発射前のガイド線（ブロック・壁・端で跳ね返る先まで） ---- */
+// 発射前のガイド線：実際の玉と同じ計算で「ためしに飛ばして」、通る道と最初に当たるブロックを出す
+function guidePath() {
+  if (!S.guideOn || G.state !== "play" || S.guideLen <= 0) return null;
+  const st = G.balls.find(b => b.stuck); if (!st) return null;
+  const a = G.aim * Math.PI / 180, sp = ballSpeed();
+  const b = { x: st.x, y: st.y, vx: sp * Math.sin(a), vy: -sp * Math.cos(a), loop: -1e9 };
+  const len = stepLength(), pts = [[b.x, b.y]];
+  let travelled = 0, hit = null, hitAt = -1, after = 0;
+  G.dry = { hit: null };
+  try {
+    for (let i = 0; i < 20000; i++) {
+      const vx = b.vx, vy = b.vy;
+      if (!moveStep(b, len)) break;
+      travelled += len;
+      if (b.vx !== vx || b.vy !== vy) pts.push([b.x, b.y]);   // 跳ね返った所
+      if (G.dry.hit && !hit) { hit = { ...G.dry.hit, x: b.x, y: b.y }; hitAt = pts.length - 1; if (pts[hitAt][0] !== b.x) { pts.push([b.x, b.y]); hitAt++; } }
+      if (b.y > G.paddleY) break;
+      if (hit) { after += len; if (after > 90) break; }   // 当たった後は少しだけ（跳ね返る向き）
+      else if (travelled >= S.guideLen) break;
+    }
+  } finally { G.dry = null; }
+  pts.push([b.x, b.y]);
+  return { pts, hit, hitAt };
+}
+
+/* =====================================================================
+   文字・お知らせ
+   ===================================================================== */
+function toast(text, secs = 1.5, force = false) { G.toast = { text, until: now() + secs }; }
+function bigToast(text, secs = 1.3) { G.bigToast = { text, until: now() + secs }; }
+function confirm2(key, msg) {
+  const t = now();
+  if (t - (G.pending[key] || -99) < 2) { delete G.pending[key]; return true; }
+  G.pending[key] = t; toast(msg, 2); return false;
+}
+// 文字が入りきらないときは、入るまで小さくする（狭いソースでもはみ出さないように）
+function fitFont(t, size, bold, maxW) {
+  let s = size;
+  ctx.font = `${bold ? "bold " : ""}${s}px ${FONT}`;
+  while (s > 7 && maxW > 0 && ctx.measureText(t).width > maxW) { s -= 1; ctx.font = `${bold ? "bold " : ""}${s}px ${FONT}`; }
+  return s;
+}
+function outlined(text, x, y, size, align = "center", fill = "#FFFFFF", maxW = G.W - 8) {
+  size = fitFont(text, size, true, maxW);
+  ctx.textAlign = align; ctx.textBaseline = "middle";
+  ctx.lineJoin = "round"; ctx.lineWidth = Math.max(3, size / 5); ctx.strokeStyle = "#000";
+  ctx.strokeText(text, x, y); ctx.fillStyle = fill; ctx.fillText(text, x, y);
+}
+// ゲーミング虹色の文字：1文字ずつ色が流れて、ぴょこぴょこ跳ねて、光る
+const GAMING_FONT = '"HGS創英角ﾎﾟｯﾌﾟ体", "HG創英角ﾎﾟｯﾌﾟ体", "HGP創英角ﾎﾟｯﾌﾟ体", "Arial Black", "Impact", ' + FONT;
+function gamingText(t, cx, cy, size, offset = 0) {
+  const chars = [...t], tm = now(), maxW = G.W - 12;
+  let s = size;
+  ctx.font = `bold ${s}px ${GAMING_FONT}`;
+  while (s > 8 && ctx.measureText(t).width > maxW) { s -= 1; ctx.font = `bold ${s}px ${GAMING_FONT}`; }
+  const widths = chars.map(ch => ctx.measureText(ch).width), total = widths.reduce((a, b) => a + b, 0);
+  let x = cx - total / 2;
+  ctx.save();
+  ctx.textAlign = "left"; ctx.textBaseline = "middle"; ctx.lineJoin = "round";
+  chars.forEach((ch, i) => {
+    const k = i + offset, hue = (tm * 300 + k * 32) % 360;
+    const y = cy + Math.sin(tm * 7 + k * 0.7) * s * 0.12;
+    const sc = 1 + Math.sin(tm * 5 + k * 0.9) * 0.06;
+    ctx.save();
+    ctx.translate(x + widths[i] / 2, y); ctx.scale(sc, sc); ctx.rotate(Math.sin(tm * 4 + k) * 0.06);
+    ctx.shadowColor = `hsl(${hue}, 100%, 60%)`; ctx.shadowBlur = s * 0.5;
+    ctx.lineWidth = Math.max(4, s / 3.2); ctx.strokeStyle = "#000"; ctx.strokeText(ch, -widths[i] / 2, 0);
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = Math.max(2, s / 9); ctx.strokeStyle = "#FFFFFF"; ctx.strokeText(ch, -widths[i] / 2, 0);
+    const g = ctx.createLinearGradient(0, -s / 2, 0, s / 2);
+    g.addColorStop(0, `hsl(${hue}, 100%, 72%)`); g.addColorStop(0.5, `hsl(${(hue + 40) % 360}, 100%, 55%)`); g.addColorStop(1, `hsl(${(hue + 80) % 360}, 100%, 45%)`);
+    ctx.fillStyle = g; ctx.fillText(ch, -widths[i] / 2, 0);
+    ctx.restore();
+    x += widths[i];
+  });
+  ctx.restore();
+}
+function text(t, x, y, size, color = "#FFFFFF", align = "center", bold = true, maxW = G.W - 8) {
+  fitFont(t, size, bold, maxW); ctx.textAlign = align; ctx.textBaseline = "middle";
+  ctx.fillStyle = color; ctx.fillText(t, x, y);
+}
+function box(x, y, w, h, fill, stroke, lw = 1) {
+  ctx.fillStyle = fill; ctx.fillRect(x, y, w, h);
+  if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.strokeRect(x + lw / 2, y + lw / 2, w - lw, h - lw); }
+}
+
+/* =====================================================================
+   タイトル画面
+   ===================================================================== */
+// [キー, 表示名, 単位, 最小, 最大, ← →で変わる量, Shift+← →で変わる量]
+const TITLE_ROWS = [
+  ["cols", "ブロックの数（横）", "個", 1, 2000, 1, 5],
+  ["rows", "ブロックの数（縦）", "個", 1, 2000, 1, 5],
+  ["cw", "ブロックの大きさ（横）", "px", 2, 2000, 2, 10],
+  ["ch", "ブロックの大きさ（縦）", "px", 2, 2000, 2, 10],
+  ["speed", "玉の速さ", "%", 10, 2000, 10, 50],
+  ["ballR", "玉の大きさ（半径）", "px", 1, 300, 1, 5],
+  ["itemRate", "アイテムが出る確率", "%", 0, 100, 1, 5],
+  ["maxBalls", "ボールの最大数", "個", 1, 2000, 10, 50],
+  ["hpTop", "ブロックの固さ（上の段）", "回", 1, 99, 1, 5],
+  ["hpBottom", "ブロックの固さ（下の段）", "回", 1, 99, 1, 5],
+  ["wallShape", "壁の形", "", 0, WALL_SHAPES.length - 1, 1, 1],
+  ["wallKind", "壁の種類", "", 0, WALL_KINDS.length - 1, 1, 1],
+  ["wallSize", "壁で守る範囲", "%", 5, 95, 5, 10],
+  ["presetWall", "形で作る壁", "", 0, PRESET_WALL.length - 1, 1, 1],
+  ["breakHp", "壊せる壁の固さ", "回", 1, 99, 1, 5],
+  ["lane", "ブロックとバーの間", "px", 20, 3000, 10, 50],
+  ["sidePad", "壁とブロックの間（左右）", "px", 0, 500, 2, 10],
+  ["topMargin", "壁とブロックの間（上）", "px", 0, 500, 2, 10],
+  ["bounceArea", "玉が跳ね返る場所", "", 0, 1, 1, 1],
+  ["frameOn", "跳ね返る場所の枠の線", "", 0, 1, 1, 1],
+  ["melodyEdit", "玉が当たったときの音", "", 0, 0, 0, 0],
+  ["wallEdit", "壁・ブロックを手で置く", "", 0, 0, 0, 0],
+];
+const TEXT_ROWS = ["wallShape", "wallKind", "presetWall", "bounceArea", "frameOn", "melodyEdit", "wallEdit"];
+const melodyLabel = () => S.melodyOn && S.melody.length ? `メロディ（${S.melody.length}音）` : "段ごとの音";
+const CHOICES = { wallShape: WALL_SHAPES, wallKind: WALL_KINDS, presetWall: PRESET_WALL,
+                  bounceArea: ["ブロックの幅", "画面の端"], frameOn: ["表示する", "表示しない"] };
+
+function titleDisplay(i, key, unit) {
+  if (G.inputBuf !== null && i === G.titleIndex) return `${G.inputBuf}▏ ${unit}`;
+  if (CHOICES[key]) return CHOICES[key][S[key]];
+  if (key === "wallEdit") return "クリック / Enter";
+  if (key === "melodyEdit") return melodyLabel() + " ▸";
+  return `${S[key]} ${unit}`;
+}
+
+function titleSet(key, v) {
+  const row = TITLE_ROWS.find(r => r[0] === key);
+  v = clamp(Math.round(v), row[3], row[4]);
+  if (v === S[key]) return;
+  pushUndo();
+  S[key] = v;
+  if (["speed", "ballR", "itemRate", "maxBalls"].includes(key)) { /* 見た目は変わらない */ }
+  else requestPreview();
+  saveSoon();
+}
+function titleChange(i, d) {
+  const key = TITLE_ROWS[i][0];
+  if (key === "wallEdit" || key === "melodyEdit") return;
+  if (CHOICES[key]) {
+    pushUndo();
+    S[key] = (S[key] + (d > 0 ? 1 : -1) + CHOICES[key].length) % CHOICES[key].length;
+    buildBlocks(); saveSoon(); return;
+  }
+  titleSet(key, S[key] + d);
+}
+function requestPreview() {
+  // 押しっぱなしで変えている間は、ブロックの作り直しを 0.12 秒に1回にまとめる（軽くするため）
+  if (!G.suppressUndo) { buildBlocks(); return; }
+  if (!G.previewJob) G.previewJob = setTimeout(() => { G.previewJob = null; buildBlocks(); }, 120);
+}
+function holdStep(i, el) {
+  const [, , , , , small, big] = TITLE_ROWS[i];
+  if (TEXT_ROWS.includes(TITLE_ROWS[i][0])) return 1;
+  if (el < 1) return small;
+  if (el < 2) return small * 2;
+  if (el < 3.5) return big;
+  return big * 4;
+}
+
+const APP_VERSION = "2026-12-05 ガイド精密9";
+function drawTitle() {
+  G.rects = [];
+  const n = TITLE_ROWS.length;
+  // 入りきらないときは、項目をスクロールして表示する（「スタート」はいつも見える）
+  const pw = Math.min(600, G.W - 8), header = 74, footer = 136;
+  const rh = Math.floor(clamp((G.H - 8 - header - footer) / n, 26, 34));
+  const vis = clamp(Math.floor((G.H - 8 - header - footer) / rh), 2, n);
+  if (G.titleIndex < n) {
+    if (G.titleIndex < G.titleScroll) G.titleScroll = G.titleIndex;
+    if (G.titleIndex >= G.titleScroll + vis) G.titleScroll = G.titleIndex - vis + 1;
+  }
+  G.titleScroll = clamp(G.titleScroll || 0, 0, n - vis);
+  G.titleVis = vis;
+  const ph = header + vis * rh + footer;
+  const x0 = (G.W - pw) / 2, y0 = Math.max(4, (G.H - ph) / 2);
+  box(x0, y0, pw, ph, "rgba(30,30,40,0.96)", "#FFFFFF", 2);
+  text(APP_NAME, G.W / 2, y0 + 26, 19, "#FFFFFF", "center", true, pw - 16);
+  text("数字は ← → か、数字キーで直接入力（Enter で決定）", G.W / 2, y0 + 54, 11, "#DDDDEE", "center", false, pw - 16);
+  const fs = rh < 30 ? 12 : 13;
+  TITLE_ROWS.forEach(([key, label, unit], i) => {
+    if (i < G.titleScroll || i >= G.titleScroll + vis) return;
+    const pad = pw < 480 ? 8 : 20;
+    const ry = y0 + header + (i - G.titleScroll) * rh, rx0 = x0 + pad, rx1 = x0 + pw - pad, on = i === G.titleIndex;
+    const typing = on && G.inputBuf !== null;
+    const dim = ["wallSize", "wallKind", "presetWall"].includes(key) && ["なし", "手で置く"].includes(WALL_SHAPES[S.wallShape]);
+    box(rx0, ry, rx1 - rx0, rh - 4, on ? "#3A3550" : "#2A2A36", on ? "#FFD34E" : "#555566", on ? 3 : 1);
+    const cy = ry + (rh - 4) / 2;
+    const dec = rx1 - Math.min(200, (rx1 - rx0) * 0.46), inc = rx1 - 18;
+    text(label, rx0 + 10, cy, fs, dim ? "#888899" : "#FFFFFF", "left", true, dec - 22 - (rx0 + 10));
+    if (key !== "wallEdit" && key !== "melodyEdit") {
+      text("◀", dec, cy, fs + 2, "#FFD34E"); text("▶", inc, cy, fs + 2, "#FFD34E");
+      G.rects.push(["dec", i, dec - 18, ry, 36, rh - 4], ["inc", i, inc - 18, ry, 36, rh - 4]);
+    }
+    if (typing) box(dec + 18, ry + 3, inc - dec - 36, rh - 10, "#FFFFFF", "#FFD34E", 2);
+    text(titleDisplay(i, key, unit), (dec + inc) / 2, cy, fs, typing ? "#1E1E28" : (dim ? "#888899" : "#FFFFFF"), "center", true, inc - dec - 38);
+    if (!TEXT_ROWS.includes(key)) G.rects.push(["value", i, dec + 18, ry, inc - dec - 36, rh - 4]);
+    G.rects.push(["row", i, rx0, ry, rx1 - rx0, rh - 4]);
+  });
+  // スクロールできるときの印
+  if (vis < n) {
+    const more = [];
+    if (G.titleScroll > 0) more.push(`▲ 上に ${G.titleScroll} 項目`);
+    if (G.titleScroll + vis < n) more.push(`▼ 下に ${n - G.titleScroll - vis} 項目`);
+    text(more.join("　") + "（↑↓ かホイールで動かす）", G.W / 2, y0 + header + vis * rh + 4, 10, "#FFD34E", "center", true, pw - 16);
+  }
+  const iy = y0 + header + vis * rh + 22;
+  let info = `全体の大きさ  ${G.aw} × ${G.ah}　（ブロック ${G.total} 個`;
+  if (G.wallCells.size) info += `・壁 ${G.wallCells.size} 個`;
+  if (G.wallEdges.size) info += `・線 ${G.wallEdges.size} 本`;
+  text(info + "）", G.W / 2, iy, 12, "#DDDDEE", "center", false, pw - 16);
+  // 余白なしでぴったりになる OBS のソースの大きさ
+  const [rw, rh2] = recommendedSize();
+  const exact = Math.abs(G.W - rw) <= 2 && Math.abs(G.H - rh2) <= 2;
+  if (!fits()) text("※ はみ出しています。OBS のソースを 幅 " + rw + " × 高さ " + rh2 + " にしてください",
+                    G.W / 2, iy + 18, 11, "#FF8A8A", "center", true, pw - 16);
+  else text(exact ? `OBS のソースの大きさ ${G.W} × ${G.H}（ぴったり・余白なし）`
+                  : `余白をなくすには、OBS のソースを 幅 ${rw} × 高さ ${rh2} に（今 ${G.W} × ${G.H}）`,
+            G.W / 2, iy + 18, 11, exact ? "#7CFF8A" : "#FFD34E", "center", true, pw - 16);
+  const by = iy + 32, on = G.titleIndex === n;
+  box(G.W / 2 - 120, by, 240, 44, on ? "#FF5FA2" : "#B04878", on ? "#FFFFFF" : "#DDAACC", on ? 3 : 1);
+  text("スタート", G.W / 2, by + 22, 18);
+  G.rects.push(["start", n, G.W / 2 - 120, by, 240, 44]);
+  text("↑ ↓ で選ぶ　← → で変える（Shift で大きく）　Enter で決定　Esc でメニュー", G.W / 2, y0 + ph - 14, 10, "#DDDDEE", "center", false, pw - 16);
+}
+
+function titleStart() {
+  flushPreview();
+  if (G.total === 0) { toast("壊せるブロックがありません（壁を減らしてください）", 2.5); return; }
+  saveSoon(); G.held.clear();
+  newRound(false);
+  toast(`ブロック ${S.cols}×${S.rows}・玉の速さ ${S.speed}%・壁「${WALL_SHAPES[S.wallShape]}」でスタート`, 2.5);
+}
+function titleEnter() {
+  const key = G.titleIndex < TITLE_ROWS.length ? TITLE_ROWS[G.titleIndex][0] : null;
+  if (key === "wallEdit") startEdit();
+  else if (key === "melodyEdit") openMelodyEditor();
+  else titleStart();
+}
+function inputCommit() {
+  const buf = G.inputBuf; G.inputBuf = null;
+  if (buf && G.titleIndex < TITLE_ROWS.length) titleSet(TITLE_ROWS[G.titleIndex][0], parseInt(buf, 10));
+}
+function titleKey(k, e) {
+  const n = TITLE_ROWS.length;
+  const onNumber = G.titleIndex < n && !TEXT_ROWS.includes(TITLE_ROWS[G.titleIndex][0]);
+  if (/^[0-9]$/.test(k) && onNumber) {
+    const buf = (G.inputBuf || "") + k;
+    G.inputBuf = buf.replace(/^0+/, "").slice(0, 5) || "0"; return;
+  }
+  if (G.inputBuf !== null) {
+    if (k === "backspace") { G.inputBuf = G.inputBuf.slice(0, -1); return; }
+    if (k === "escape") { G.inputBuf = null; return; }
+    if (k === "enter") { inputCommit(); return; }
+    inputCommit();
+  }
+  if (k === "arrowup" || k === "w") G.titleIndex = (G.titleIndex - 1 + n + 1) % (n + 1);
+  else if (k === "arrowdown" || k === "s") G.titleIndex = (G.titleIndex + 1) % (n + 1);
+  else if (["arrowleft", "a", "arrowright", "d"].includes(k)) {
+    if (G.titleIndex < n) {
+      const t = now(), kh = G.keyHold;
+      const repeat = e.repeat || (kh.key === k && t - kh.last < 0.25);
+      if (!repeat) kh.t0 = t;
+      kh.key = k; kh.last = t;
+      const step = e.shiftKey ? TITLE_ROWS[G.titleIndex][6] : holdStep(G.titleIndex, t - kh.t0);
+      G.suppressUndo = repeat;
+      try { titleChange(G.titleIndex, (k === "arrowright" || k === "d") ? step : -step); }
+      finally { G.suppressUndo = false; }
+    }
+  } else if (k === "enter" || k === " ") titleEnter();
+}
+function hitRect(x, y) {
+  // 重なっているときは、いちばん小さいもの（◀ ▶ ボタンなど）を優先する
+  let best = null, area = Infinity;
+  for (const [kind, idx, rx, ry, rw, rh] of G.rects) {
+    if (x >= rx && x <= rx + rw && y >= ry && y <= ry + rh && rw * rh < area) { best = [kind, idx]; area = rw * rh; }
+  }
+  return best;
+}
+function flushPreview() {
+  if (G.previewJob) { clearTimeout(G.previewJob); G.previewJob = null; buildBlocks(); }
+}
+function titleMouse(x, y, click) {
+  const h = hitRect(x, y); if (!h) return;
+  const [kind, i] = h;
+  if (click && G.inputBuf !== null && !(kind === "value" && i === G.titleIndex)) inputCommit();
+  if (G.inputBuf === null) G.titleIndex = i;
+  if (!click) return;
+  if (kind === "dec" || kind === "inc") {
+    const sign = kind === "dec" ? -1 : 1;
+    if (TEXT_ROWS.includes(TITLE_ROWS[i][0])) titleChange(i, sign);
+    else startHold(el => titleChange(i, sign * holdStep(i, el)));
+  } else if (kind === "value") { G.titleIndex = i; G.inputBuf = ""; }
+  else if (kind === "start") titleStart();
+  else if (kind === "row" && TITLE_ROWS[i][0] === "wallEdit") startEdit();
+  else if (kind === "row" && TITLE_ROWS[i][0] === "melodyEdit") openMelodyEditor();
+}
+
+/* ---- 長押し（押しっぱなしで くり返し・だんだん速く） ---- */
+function startHold(fn) {
+  stopHold();
+  G.hold = { fn, t0: now(), job: null };
+  fn(0);
+  const tick = () => {
+    if (!G.hold) return;
+    const el = now() - G.hold.t0;
+    G.suppressUndo = true;
+    try { G.hold.fn(el); } finally { G.suppressUndo = false; }
+    G.hold.job = setTimeout(tick, el < 1 ? 110 : 50);
+  };
+  G.hold.job = setTimeout(tick, 400);
+}
+function stopHold() { if (G.hold) clearTimeout(G.hold.job); G.hold = null; }
+
+/* ---- 元に戻す（Ctrl+Z）・やり直し（Ctrl+Y） ---- */
+function pushUndo() {
+  if (G.suppressUndo) return;
+  G.undo.push(JSON.stringify(S)); if (G.undo.length > 200) G.undo.shift();
+  G.redo = [];
+}
+function undo(redo) {
+  const src = redo ? G.redo : G.undo, dst = redo ? G.undo : G.redo;
+  if (!src.length) { toast(redo ? "これ以上やり直せません" : "これ以上戻せません"); return; }
+  dst.push(JSON.stringify(S));
+  S = Object.assign(clone(DEFAULTS), JSON.parse(src.pop()));
+  if (G.state === "edit") S.wallShape = WALL_SHAPES.indexOf("手で置く");
+  G.inputBuf = null;
+  buildBlocks(); saveSoon();
+  toast(redo ? "やり直しました" : "1つ前に戻しました", 1.2);
+}
+
+/* =====================================================================
+   壁・ブロックを手で置く（編集画面）
+   ===================================================================== */
+const EDIT_TOOLS = [
+  ["b1", "ブロック（1回）", "cell"], ["b2", "ブロック（2回）", "cell"], ["b3", "ブロック（3回）", "cell"],
+  ["wf", "壊れない壁", "cell"], ["wb", "壊せる壁", "cell"], ["lf", "壊れない線", "edge"], ["lb", "壊せる線", "edge"],
+  ["be", "ブロックを消す", "cell"], ["le", "線を消す", "edge"],
+];
+const toolErases = () => ["be", "le"].includes(EDIT_TOOLS[G.editTool][0]);
+const toolKind = () => EDIT_TOOLS[G.editTool][2];
+
+function startEdit() {
+  flushPreview();
+  // 今見えている壁を、そのまま手で直せるようにする
+  S.customWalls = Object.fromEntries(G.wallCells);
+  S.customEdges = Object.fromEntries(G.wallEdges);
+  S.wallShape = WALL_SHAPES.indexOf("手で置く");
+  if (WALL_KINDS[S.wallKind] === "すき間に線" && toolKind() !== "edge") G.editTool = 5;
+  G.state = "edit"; G.drag = null;
+  buildBlocks(); saveSoon();
+}
+function endEdit() { G.drag = null; G.state = "title"; buildBlocks(); saveSoon(); }
+
+function cellAt(x, y) {
+  const c = Math.floor((x - G.ix) / S.cw), r = Math.floor((y - G.iy) / S.ch);
+  return r >= 0 && r < S.rows && c >= 0 && c < S.cols ? [r, c] : null;
+}
+function cellAtClamped(x, y) {
+  return [clamp(Math.floor((y - G.iy) / S.ch), 0, S.rows - 1), clamp(Math.floor((x - G.ix) / S.cw), 0, S.cols - 1)];
+}
+function vertexAt(x, y) {
+  return [clamp(Math.round((x - G.ix) / S.cw), 0, S.cols), clamp(Math.round((y - G.iy) / S.ch), 0, S.rows)];
+}
+function edgeAt(x, y) {
+  const fx = (x - G.ix) / S.cw, fy = (y - G.iy) / S.ch;
+  if (fx < -0.5 || fx > S.cols + 0.5 || fy < -0.5 || fy > S.rows + 0.5) return null;
+  const c = clamp(Math.floor(fx), 0, S.cols - 1), r = clamp(Math.floor(fy), 0, S.rows - 1);
+  const cands = [[Math.abs(fx - c) * S.cw, `v,${r},${c}`], [Math.abs(c + 1 - fx) * S.cw, `v,${r},${c + 1}`],
+                 [Math.abs(fy - r) * S.ch, `h,${r},${c}`], [Math.abs(r + 1 - fy) * S.ch, `h,${r + 1},${c}`]];
+  cands.sort((a, b) => a[0] - b[0]);
+  return cands[0][1];
+}
+function toolHas(target) {
+  const key = EDIT_TOOLS[G.editTool][0];
+  if (key === "be") return !(target in S.customWalls) && S.customHp[target] === 0;
+  if (key === "le") return false;
+  if (key[0] === "b") return !(target in S.customWalls) && S.customHp[target] === +key[1];
+  if (key[0] === "w") return S.customWalls[target] === (key === "wf" ? "fixed" : "break");
+  return S.customEdges[target] === (key === "lf" ? "fixed" : "break");
+}
+function toolApply(target, want) {
+  const key = EDIT_TOOLS[G.editTool][0];
+  if (key === "le") { if (want) delete S.customEdges[target]; return; }   // 線を消す（右ドラッグでは何もしない）
+  if (key === "be") {   // ブロックを消す：そのマスを空にする（壁も消す）。右ドラッグで元に戻す
+    delete S.customWalls[target];
+    if (want) S.customHp[target] = 0; else delete S.customHp[target];
+    return;
+  }
+  if (key[0] === "l") {
+    if (!edgeOk(target)) return;
+    if (want) S.customEdges[target] = key === "lf" ? "fixed" : "break"; else delete S.customEdges[target];
+  } else if (key[0] === "b") {
+    delete S.customWalls[target];
+    if (want) S.customHp[target] = +key[1]; else delete S.customHp[target];
+  } else {
+    if (want) S.customWalls[target] = key === "wf" ? "fixed" : "break"; else delete S.customWalls[target];
+  }
+}
+function dragTargets(d) {
+  if (!d.line) {
+    // 四角くまとめて：ブロック・壁は四角の中を全部、線は四角の外周
+    if (toolKind() === "edge") {
+      const [sx, sy] = d.start, [ex, ey] = d.end, out = new Set();
+      const x0 = Math.min(sx, ex), x1 = Math.max(sx, ex), y0 = Math.min(sy, ey), y1 = Math.max(sy, ey);
+      for (let c = x0; c < x1; c++) { out.add(`h,${y0},${c}`); out.add(`h,${y1},${c}`); }
+      for (let r = y0; r < y1; r++) { out.add(`v,${r},${x0}`); out.add(`v,${r},${x1}`); }
+      if (toolErases()) {   // 「線を消す」は四角の中の線も全部
+        for (let r = y0; r <= y1; r++) for (let c = x0; c < x1; c++) out.add(`h,${r},${c}`);
+        for (let r = y0; r < y1; r++) for (let c = x0; c <= x1; c++) out.add(`v,${r},${c}`);
+      }
+      return [...out];
+    }
+    const [sr, sc] = d.start, [er, ec] = d.end, out = [];
+    for (let r = Math.min(sr, er); r <= Math.max(sr, er); r++)
+      for (let c = Math.min(sc, ec); c <= Math.max(sc, ec); c++) out.push(`${r},${c}`);
+    return out;
+  }
+  if (toolKind() === "edge") {
+    const [sx, sy] = d.start, [ex, ey] = d.end, out = [];
+    if (Math.abs(ex - sx) >= Math.abs(ey - sy)) { for (let c = Math.min(sx, ex); c < Math.max(sx, ex); c++) out.push(`h,${sy},${c}`); }
+    else { for (let r = Math.min(sy, ey); r < Math.max(sy, ey); r++) out.push(`v,${r},${sx}`); }
+    return out;
+  }
+  const [sr, sc] = d.start, [er, ec] = d.end, out = [];
+  if (Math.abs(ec - sc) >= Math.abs(er - sr)) { for (let c = Math.min(sc, ec); c <= Math.max(sc, ec); c++) out.push(`${sr},${c}`); }
+  else { for (let r = Math.min(sr, er); r <= Math.max(sr, er); r++) out.push(`${r},${sc}`); }
+  return out;
+}
+// 編集画面の下に並ぶボタン（道具7つ ＋ 完了）
+// 道具の短い名前（ボタン用）
+const EDIT_SHORT = ["ブロック1回", "ブロック2回", "ブロック3回", "壊れない壁", "壊せる壁", "壊れない線", "壊せる線", "ブロック消す", "線を消す"];
+const EDIT_BAR_H = 84;
+// 道具ボタンの帯の位置：ブロックの下にすき間があればそこ。なければ画面の下（「上へ」で上に移せる）
+function editBarTop() {
+  const below = G.iy + G.ah + 4;
+  if (below + EDIT_BAR_H <= G.H) return below;
+  return G.editBarUp ? 2 : G.H - EDIT_BAR_H - 2;
+}
+const editBarFloats = () => G.iy + G.ah + 4 + EDIT_BAR_H > G.H;   // ブロックに重なる位置にあるか
+function editButtons() {
+  const T = editBarTop(), out = [];
+  const items = EDIT_TOOLS.map((t, i) => ({ i, label: `${i + 1} ${EDIT_SHORT[i] || t[1]}` }));
+  items.push({ i: -2, label: "保存・読込" });
+  if (editBarFloats()) items.push({ i: -3, label: G.editBarUp ? "▼ 下へ" : "▲ 上へ" });
+  items.push({ i: -1, label: "完了" });
+  const per = Math.ceil(items.length / 2), bw = Math.min(110, (G.W - 8) / per);
+  items.forEach((it, n) => {
+    const row = Math.floor(n / per), col = n % per;
+    const cx = G.W / 2 + (col - (per - 1) / 2) * bw, cy = T + 12 + row * 24;
+    out.push({ ...it, x: cx - bw / 2 + 2, y: cy - 10, w: bw - 4, h: 20 });
+  });
+  return out;
+}
+function editButtonAt(x, y) {
+  return editButtons().find(b => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) || null;
+}
+function dragBegin(x, y, erase, line) {
+  const btn = editButtonAt(x, y);
+  if (btn) { if (!erase) { if (btn.i === -1) endEdit(); else if (btn.i === -2) openSlotEditor(); else if (btn.i === -3) G.editBarUp = !G.editBarUp; else G.editTool = btn.i; } return; }
+  let start;
+  if (toolKind() === "edge") start = vertexAt(x, y);
+  else { if (!cellAt(x, y)) return; start = cellAtClamped(x, y); }
+  G.drag = { erase, start, end: start, x0: x, y0: y, moved: false, line: !!line };
+}
+function dragMove(x, y, line) {
+  const d = G.drag; if (!d) return;
+  if (line !== undefined) d.line = line;
+  if (Math.abs(x - d.x0) + Math.abs(y - d.y0) > 5) d.moved = true;
+  d.end = toolKind() === "edge" ? vertexAt(x, y) : cellAtClamped(x, y);
+}
+function dragEnd(x, y) {
+  if (!G.drag) return;
+  dragMove(x, y);
+  const d = G.drag; G.drag = null;
+  pushUndo();
+  if (!d.moved) {
+    // 動かさずに離した＝クリック：1つだけ置く（同じものがある所なら消す）
+    let t = null;
+    if (toolKind() === "edge") t = edgeAt(d.x0, d.y0);
+    else { const c = cellAt(d.x0, d.y0); if (c) t = `${c[0]},${c[1]}`; }
+    if (t) toolApply(t, d.erase ? false : !toolHas(t));
+  } else {
+    for (const t of dragTargets(d)) toolApply(toolKind() === "edge" ? t : t, !d.erase);
+  }
+  buildBlocks(); saveSoon();
+}
+function editKey(k) {
+  if (["enter", "escape", " "].includes(k)) endEdit();
+  else if (k === "tab") G.editTool = (G.editTool + 1) % EDIT_TOOLS.length;
+  else if (/^[1-9]$/.test(k) && +k <= EDIT_TOOLS.length) G.editTool = +k - 1;
+  else if (k === "delete" || k === "backspace") {
+    pushUndo(); S.customWalls = {}; S.customEdges = {}; S.customHp = {}; buildBlocks(); saveSoon();
+  }
+}
+function drawEdit() {
+  // マウスの下の「置ける場所」と、ドラッグ中の仮の線
+  if (G.drag && G.drag.moved) {
+    const color = G.drag.erase || toolErases() ? "#FF5A5A" : "#FFD34E";
+    ctx.strokeStyle = color; ctx.fillStyle = color;
+    if (!G.drag.line) {
+      // 四角くまとめて置くときの仮の枠
+      const [a, b] = toolKind() === "edge"
+        ? [[G.drag.start[0], G.drag.start[1]], [G.drag.end[0], G.drag.end[1]]]
+        : [[G.drag.start[1], G.drag.start[0]], [G.drag.end[1], G.drag.end[0]]];
+      const add = toolKind() === "edge" ? 0 : 1;
+      const x0 = G.ix + Math.min(a[0], b[0]) * S.cw, x1 = G.ix + (Math.max(a[0], b[0]) + add) * S.cw;
+      const y0 = G.iy + Math.min(a[1], b[1]) * S.ch, y1 = G.iy + (Math.max(a[1], b[1]) + add) * S.ch;
+      ctx.globalAlpha = 0.25; ctx.fillRect(x0, y0, x1 - x0, y1 - y0); ctx.globalAlpha = 1;
+      ctx.lineWidth = toolKind() === "edge" ? Math.max(3, S.lineW + 2) : 3;
+      ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+    } else if (toolKind() === "edge") {
+      const [sx, sy] = G.drag.start; let [ex, ey] = G.drag.end;
+      if (Math.abs(ex - sx) >= Math.abs(ey - sy)) ey = sy; else ex = sx;
+      const p0 = [G.ix + sx * S.cw, G.iy + sy * S.ch], p1 = [G.ix + ex * S.cw, G.iy + ey * S.ch];
+      ctx.lineWidth = Math.max(3, S.lineW + 2);
+      ctx.beginPath(); ctx.moveTo(...p0); ctx.lineTo(...p1); ctx.stroke();
+      for (const p of [p0, p1]) { ctx.beginPath(); ctx.arc(p[0], p[1], 5, 0, Math.PI * 2); ctx.fill(); }
+    } else {
+      ctx.lineWidth = 3;
+      for (const t of dragTargets(G.drag)) {
+        const [r, c] = t.split(",").map(Number);
+        ctx.strokeRect(G.ix + c * S.cw + 1.5, G.iy + r * S.ch + 1.5, S.cw - 3, S.ch - 3);
+      }
+    }
+  } else if (G.hover && G.mouseX !== null && !editButtonAt(G.mouseX, G.mouseY)) {
+    ctx.strokeStyle = "#FFD34E"; ctx.lineWidth = 2;
+    if (toolKind() === "edge") {
+      const e = edgeAt(G.mouseX, G.mouseY);
+      if (e) { const [x0, y0, x1, y1] = edgeRect(e); ctx.strokeRect(x0 - 2, y0 - 2, x1 - x0 + 4, y1 - y0 + 4); }
+    } else {
+      const c = cellAt(G.mouseX, G.mouseY);
+      if (c) ctx.strokeRect(G.ix + c[1] * S.cw, G.iy + c[0] * S.ch, S.cw, S.ch);
+    }
+  }
+  // 道具の一覧
+  const T = editBarTop();
+  // ドラッグ中に帯の上を通るときは、下が見えるように薄くする
+  const dimBar = G.drag && G.drag.moved && G.mouseY >= T && G.mouseY <= T + EDIT_BAR_H;
+  if (dimBar) ctx.globalAlpha = 0.2;
+  box(0, T, G.W, EDIT_BAR_H, "rgba(20,20,28,0.88)");
+  for (const b of editButtons()) {
+    const on = b.i === G.editTool, over = G.hover && G.mouseX !== null && G.mouseX >= b.x && G.mouseX <= b.x + b.w && G.mouseY >= b.y && G.mouseY <= b.y + b.h;
+    const fill = on ? "#FFD34E" : b.i === -1 ? "#3A5A3A" : b.i === -2 ? "#3A4A6A" : over ? "#44445A" : "#2A2A36";
+    box(b.x, b.y, b.w, b.h, fill, on || over ? "#FFFFFF" : "#777788");
+    text(b.label, b.x + b.w / 2, b.y + b.h / 2, 10, on ? "#1E1E28" : "#FFFFFF", "center", true, b.w - 4);
+  }
+  outlined("道具はクリックか 1〜9・Tab　ドラッグで四角くまとめて置く　Shift＋ドラッグでまっすぐ　右ドラッグで消す", G.W / 2, T + 60, 10);
+  const hard = Object.values(S.customHp).filter(v => v > 1).length;
+  outlined(`Ctrl+Z 戻す　Delete 全部消す　Enter / Esc 戻る　（壁 ${G.wallCells.size}・線 ${G.wallEdges.size}・固いブロック ${hard}）`,
+           G.W / 2, T + 76, 10);
+  ctx.globalAlpha = 1;
+}
+
+/* =====================================================================
+   玉が当たったときの音（メロディ）
+   ・音の並びを文字で入力するか、MIDI / MusicXML ファイルから読み込む
+   ・ブロックに当たるたびに、並べた順に1音ずつ鳴り、最後まで行ったら最初に戻る
+   ===================================================================== */
+const SOLFEGE = [["ファ", 5], ["ふぁ", 5], ["ド", 0], ["ど", 0], ["レ", 2], ["れ", 2], ["ミ", 4], ["み", 4],
+                 ["ソ", 7], ["そ", 7], ["ラ", 9], ["ら", 9], ["シ", 11], ["し", 11]];
+const LETTER = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+const NAMES_FLAT = ["ド", "レ♭", "レ", "ミ♭", "ミ", "ファ", "ソ♭", "ソ", "ラ♭", "ラ", "シ♭", "シ"];
+const REST = null;
+
+// 1つの音の文字（例：ド5、ミ♭5、ファ#4、C5、Eb5、R）→ MIDI の音の番号（60 = 真ん中のド）
+function parseNoteToken(tok) {
+  let t = tok.normalize("NFKC").trim();
+  if (!t) return undefined;
+  if (/^(r|休|-|_|・|x)$/i.test(t)) return REST;
+  let base = null, rest = "";
+  for (const [name, v] of SOLFEGE) if (t.startsWith(name)) { base = v; rest = t.slice(name.length); break; }
+  if (base === null) {
+    const m = /^([A-Ga-g])(.*)$/.exec(t);
+    if (!m) return undefined;
+    base = LETTER[m[1].toUpperCase()]; rest = m[2];
+  }
+  let acc = 0;
+  while (rest.length && /^[#♯b♭]/.test(rest)) { acc += (rest[0] === "#" || rest[0] === "♯") ? 1 : -1; rest = rest.slice(1); }
+  let oct = 5;
+  if (rest.length) { if (!/^-?\d+$/.test(rest)) return undefined; oct = parseInt(rest, 10); }
+  return (oct + 1) * 12 + base + acc;   // 高さの上限・下限はなし（聞こえる範囲を超えた音は、聞こえる端の高さで鳴る）
+}
+function parseMelodyText(text) {
+  const toks = text.normalize("NFKC").split(/[\s,、，|/]+/).filter(Boolean);
+  const notes = [], bad = [];
+  for (const tk of toks) {
+    const v = parseNoteToken(tk);
+    if (v === undefined) bad.push(tk); else notes.push(v);
+  }
+  return { notes, bad };
+}
+function noteName(m) {
+  if (m === REST) return "R";
+  return NAMES_FLAT[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
+}
+const melodyToText = arr => arr.map(noteName).join(" ");
+
+// ---- MIDI ファイル（.mid）を読む：いちばん上の音を拾ってメロディにする ----
+function parseMidi(buf) {
+  const d = new DataView(buf); let p = 0;
+  const str = n => { let s = ""; for (let i = 0; i < n; i++) s += String.fromCharCode(d.getUint8(p + i)); p += n; return s; };
+  const u32 = () => { const v = d.getUint32(p); p += 4; return v; };
+  const u16 = () => { const v = d.getUint16(p); p += 2; return v; };
+  const vlq = () => { let v = 0, b; do { b = d.getUint8(p++); v = (v << 7) | (b & 0x7f); } while (b & 0x80); return v; };
+  if (str(4) !== "MThd") throw new Error("MIDI ファイルではないようです");
+  const hl = u32(); u16(); const ntr = u16(); p += hl - 4;
+  const events = [];   // [tick, note]
+  for (let t = 0; t < ntr && p < d.byteLength; t++) {
+    if (str(4) !== "MTrk") throw new Error("MIDI の中身が読めませんでした");
+    const len = u32(), end = p + len; let tick = 0, status = 0;
+    while (p < end) {
+      tick += vlq();
+      let b = d.getUint8(p);
+      if (b & 0x80) { status = b; p++; } else if (!status) break;
+      const type = status & 0xf0;
+      if (status === 0xff) { p++; const l = vlq(); p += l; }
+      else if (status === 0xf0 || status === 0xf7) { const l = vlq(); p += l; }
+      else if (type === 0x90) { const n = d.getUint8(p), v = d.getUint8(p + 1); p += 2; if (v > 0 && (status & 0x0f) !== 9) events.push([tick, n]); }
+      else if (type === 0xc0 || type === 0xd0) p += 1;
+      else p += 2;
+    }
+    p = end;
+  }
+  events.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const out = []; let lastTick = -1;
+  for (const [tk, n] of events) { if (tk !== lastTick) { out.push(n); lastTick = tk; } }  // 同時に鳴る音は一番上だけ
+  return out;
+}
+
+// ---- MusicXML（.musicxml / .xml）を読む：最初のパートの上の段の、いちばん上の音 ----
+function parseMusicXml(xml) {
+  const part = (/<part\b[\s\S]*?<\/part>/.exec(xml) || [xml])[0];
+  const notes = [];
+  const STEP = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+  for (const m of part.matchAll(/<note\b[\s\S]*?<\/note>/g)) {
+    const n = m[0];
+    if (/<grace\b/.test(n)) continue;
+    const staff = /<staff>\s*(\d+)\s*<\/staff>/.exec(n);
+    if (staff && staff[1] !== "1") continue;            // 下の段（左手）は使わない
+    const voice = /<voice>\s*(\d+)\s*<\/voice>/.exec(n);
+    if (voice && voice[1] !== "1") continue;
+    if (/<chord\s*\/>/.test(n)) continue;               // 和音の2つ目以降は使わない
+    if (/<rest\b/.test(n)) continue;                    // 休符は飛ばす
+    if (/<tie\s+type="stop"\s*\/>/.test(n) && !/<tie\s+type="start"\s*\/>/.test(n)) continue;  // タイでつながった音は1回
+    const step = /<step>\s*([A-G])\s*<\/step>/.exec(n), oct = /<octave>\s*(-?\d+)\s*<\/octave>/.exec(n);
+    if (!step || !oct) continue;
+    const alter = /<alter>\s*(-?[\d.]+)\s*<\/alter>/.exec(n);
+    notes.push((parseInt(oct[1], 10) + 1) * 12 + STEP[step[1]] + (alter ? Math.round(parseFloat(alter[1])) : 0));
+  }
+  return notes;
+}
+
+// ---- 鳴らす ----
+function midiFreq(m) { return 440 * Math.pow(2, (m - 69) / 12); }
+function playHitSound(rowFrac, hard) {
+  if (S.melodyOn && S.melody && S.melody.length) {
+    const i = G.melodyIndex % S.melody.length;
+    const m = S.melody[i];
+    if (m === REST) { G.melodyIndex++; return; }
+    if (Snd.note(midiFreq(m), 0.09)) G.melodyIndex++;   // 鳴らせたときだけ次の音へ（順番がずれないように）
+    return;
+  }
+  if (hard) Snd.play("hard"); else Snd.play("block", rowFrac);
+}
+
+/* =====================================================================
+   メロディの入力画面（文字を打つので、ここだけ HTML の部品を使う）
+   ===================================================================== */
+let melodyPanel = null, previewTimer = null;
+function openMelodyEditor() {
+  if (melodyPanel) return;
+  G.modal = true; G.held.clear(); stopHold();
+  const wrap = document.createElement("div");
+  wrap.style.cssText = "position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.35);z-index:10;font-family:" + FONT;
+  const w = Math.min(560, G.W - 12);
+  wrap.innerHTML = `
+  <div style="width:${w}px;max-height:${G.H - 12}px;overflow:auto;background:#1E1E28;border:2px solid #fff;color:#fff;padding:12px 14px;box-sizing:border-box;font-size:12px;line-height:1.6">
+    <div style="font-size:17px;font-weight:bold;text-align:center;margin-bottom:6px">玉が当たったときの音（メロディ）</div>
+    <div>ブロックに当たるたびに、この順番で1音ずつ鳴ります。最後まで行ったら最初に戻ります。</div>
+    <div style="color:#ccd;margin:4px 0">書き方：<b>ド レ ミ ファ ソ ラ シ</b>（または <b>C D E F G A B</b>）を空白で区切る。<br>
+      ♯は <b>#</b>、♭は <b>b</b> か <b>♭</b>。高さは数字（<b>ド5</b> が真ん中のドの1つ上、数字なしは5）。<b>R</b> は休み。<br>
+      例：<span style="color:#FFD34E">ド5 レ5 ミ♭5 ファ5 ソ5 R ソ5 ド6</span></div>
+    <textarea id="mel_text" spellcheck="false" style="width:100%;height:${Math.max(90, Math.min(220, G.H - 330))}px;box-sizing:border-box;background:#fff;color:#111;font-size:14px;padding:6px"></textarea>
+    <div id="mel_info" style="min-height:18px;color:#7CFF8A"></div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">
+      <label style="background:#3A3550;border:1px solid #FFD34E;padding:5px 8px;cursor:pointer">ファイルから読み込む（.mid / .musicxml）
+        <input id="mel_file" type="file" accept=".mid,.midi,.musicxml,.xml" style="display:none"></label>
+      <button id="mel_play" style="padding:5px 10px">試し聞き</button>
+      <button id="mel_clear" style="padding:5px 10px">全部消す</button>
+    </div>
+    <div style="margin-top:8px"><label><input id="mel_on" type="checkbox"> このメロディを使う（OFF なら、段ごとに高さが変わるいつもの音）</label></div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px">
+      <button id="mel_cancel" style="padding:6px 14px">やめる</button>
+      <button id="mel_ok" style="padding:6px 18px;font-weight:bold;background:#FF5FA2;color:#fff;border:2px solid #fff">決定</button>
+    </div>
+    <div style="color:#aab;margin-top:6px">※ 楽譜アプリ（MuseScore など）では「エクスポート」で MIDI か MusicXML（非圧縮）を選んで保存してください。<br>
+      ※ 読み込むと、いちばん上の段の、いちばん高い音を順に拾います。</div>
+  </div>`;
+  document.body.appendChild(wrap);
+  melodyPanel = wrap;
+  const $ = id => wrap.querySelector("#" + id);
+  const ta = $("mel_text"), info = $("mel_info");
+  ta.value = melodyToText(S.melody || []);
+  $("mel_on").checked = !!S.melodyOn;
+  const check = () => {
+    const { notes, bad } = parseMelodyText(ta.value);
+    if (bad.length) { info.style.color = "#FF8A8A"; info.textContent = `読めない所があります：${bad.slice(0, 5).join(" ")}${bad.length > 5 ? " …" : ""}`; }
+    else { info.style.color = "#7CFF8A"; info.textContent = `${notes.length} 音`; }
+    return { notes, bad };
+  };
+  ta.addEventListener("input", check); check();
+  ta.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Escape") closeMelodyEditor(); });
+  $("mel_file").addEventListener("change", async e => {
+    const f = e.target.files[0]; if (!f) return;
+    try {
+      let notes;
+      if (/\.(mid|midi)$/i.test(f.name)) notes = parseMidi(await f.arrayBuffer());
+      else {
+        const text = await f.text();
+        if (text.startsWith("PK")) throw new Error("圧縮された MusicXML（.mxl）は読めません。非圧縮（.musicxml）で書き出してください");
+        notes = parseMusicXml(text);
+      }
+      if (!notes.length) throw new Error("音が見つかりませんでした");
+      ta.value = melodyToText(notes); check();
+      $("mel_on").checked = true;
+      info.textContent = `${f.name} から ${notes.length} 音を読み込みました`;
+    } catch (err) { info.style.color = "#FF8A8A"; info.textContent = "読み込めませんでした：" + err.message; }
+    e.target.value = "";
+  });
+  $("mel_play").addEventListener("click", () => {
+    clearTimeout(previewTimer);
+    const { notes } = check(); let i = 0;
+    const next = () => {
+      if (!melodyPanel || i >= Math.min(notes.length, 64)) return;
+      const m = notes[i++]; if (m !== REST) Snd.note(midiFreq(m), 0.16, true);
+      previewTimer = setTimeout(next, 220);
+    };
+    next();
+  });
+  $("mel_clear").addEventListener("click", () => { ta.value = ""; check(); });
+  $("mel_cancel").addEventListener("click", closeMelodyEditor);
+  $("mel_ok").addEventListener("click", () => {
+    const { notes, bad } = check();
+    if (bad.length) return;   // 読めない所があるときは閉じない
+    pushUndo();
+    S.melody = notes; S.melodyOn = $("mel_on").checked && notes.length > 0; G.melodyIndex = 0;
+    saveSoon(); closeMelodyEditor();
+    toast(S.melodyOn ? `メロディ（${notes.length} 音）を使います` : "いつもの音を使います", 2);
+  });
+  setTimeout(() => ta.focus(), 0);
+}
+function closeMelodyEditor() {
+  clearTimeout(previewTimer);
+  if (melodyPanel) melodyPanel.remove();
+  melodyPanel = null; G.modal = false;
+  cv.focus();
+}
+
+/* =====================================================================
+   設定の共有（書き出し・読み込み）
+   ・今の設定（メロディ・手で置いた壁も含む）を、1行の文字（コード）にする
+   ・コードを貼り付けると、その設定になる
+   ・URL の後ろに #s=コード を付けて開くと、その設定で始まる（初めて開いたときだけ）
+   ===================================================================== */
+function encodeSettings(obj) {
+  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+  let bin = ""; for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function decodeSettings(code) {
+  let c = code.trim().replace(/^.*#s=/, "").replace(/-/g, "+").replace(/_/g, "/");
+  while (c.length % 4) c += "=";
+  const bin = atob(c), bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const obj = JSON.parse(new TextDecoder().decode(bytes));
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) throw new Error("形がちがいます");
+  return obj;
+}
+function applySettings(obj) {
+  const next = Object.assign(clone(DEFAULTS), {});
+  for (const k of Object.keys(DEFAULTS)) if (k in obj) next[k] = obj[k];   // 知らない項目は使わない
+  pushUndo();
+  S = next; saveSoon();
+  G.menu = null; newRound(true);
+}
+// URL の #s=コード：同じコードは1回だけ使う（OBS が読み込み直すたびに戻ってしまわないように）
+function applyUrlSettings() {
+  try {
+    const h = location.hash || "";
+    if (!h.startsWith("#s=")) return;
+    const code = h.slice(3);
+    if (localStorage.getItem(SAVE_KEY + "_url") === code) return;
+    S = Object.assign(clone(DEFAULTS), {});
+    const obj = decodeSettings(code);
+    for (const k of Object.keys(DEFAULTS)) if (k in obj) S[k] = obj[k];
+    localStorage.setItem(SAVE_KEY, JSON.stringify(S));
+    localStorage.setItem(SAVE_KEY + "_url", code);
+  } catch (e) { /* 読めないコードは使わない */ }
+}
+
+let sharePanel = null;
+function openShareEditor() {
+  if (sharePanel || melodyPanel) return;
+  G.modal = true; G.held.clear(); stopHold();
+  const code = encodeSettings(S);
+  const base = /^https?:/.test(location.protocol) ? location.href.split("#")[0] : "";
+  const wrap = document.createElement("div");
+  wrap.style.cssText = "position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.35);z-index:10;font-family:" + FONT;
+  const w = Math.min(560, G.W - 12);
+  wrap.innerHTML = `
+  <div style="width:${w}px;max-height:${G.H - 12}px;overflow:auto;background:#1E1E28;border:2px solid #fff;color:#fff;padding:12px 14px;box-sizing:border-box;font-size:12px;line-height:1.6">
+    <div style="font-size:17px;font-weight:bold;text-align:center;margin-bottom:6px">設定を共有する</div>
+    <div>今の設定（ブロック・玉・壁・手で置いた壁・メロディなど全部）を、下の文字（コード）にしました。<br>
+      これをコピーして渡し、相手がここに貼り付けて「読み込む」を押すと、同じ設定になります。</div>
+    <textarea id="sh_text" spellcheck="false" style="width:100%;height:${Math.max(80, Math.min(160, G.H - 360))}px;box-sizing:border-box;background:#fff;color:#111;font-size:12px;padding:6px;word-break:break-all"></textarea>
+    <div id="sh_info" style="min-height:18px;color:#7CFF8A"></div>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">
+      <button id="sh_copy" style="padding:5px 10px">コードをコピー</button>
+      ${base ? '<button id="sh_url" style="padding:5px 10px">設定つきURLをコピー</button>' : ""}
+      <button id="sh_load" style="padding:5px 10px;font-weight:bold">貼り付けたコードを読み込む</button>
+    </div>
+    <div style="color:#aab;margin-top:8px">※ 「設定つきURL」を OBS のブラウザソースの URL にすると、初めて開いたときにその設定で始まります（GitHub Pages などで公開しているときだけ）。<br>
+      ※ 読み込むと、今の設定は上書きされます（Ctrl+Z で1つ戻せます）。</div>
+    <div style="display:flex;justify-content:flex-end;margin-top:10px"><button id="sh_close" style="padding:6px 16px">閉じる</button></div>
+  </div>`;
+  document.body.appendChild(wrap);
+  sharePanel = wrap;
+  const $ = id => wrap.querySelector("#" + id);
+  const ta = $("sh_text"), info = $("sh_info");
+  ta.value = code;
+  ta.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Escape") closeShareEditor(); });
+  const copy = async (t, msg) => {
+    try { await navigator.clipboard.writeText(t); info.style.color = "#7CFF8A"; info.textContent = msg; }
+    catch (e) { ta.value = t; ta.select(); info.style.color = "#FFD34E"; info.textContent = "選択したので Ctrl+C でコピーしてください"; }
+  };
+  $("sh_copy").addEventListener("click", () => copy(code, "コードをコピーしました"));
+  if (base) $("sh_url").addEventListener("click", () => copy(base + "#s=" + code, "設定つきURLをコピーしました"));
+  $("sh_load").addEventListener("click", () => {
+    try {
+      const obj = decodeSettings(ta.value);
+      closeShareEditor(); applySettings(obj); toast("設定を読み込みました", 2);
+    } catch (e) { info.style.color = "#FF8A8A"; info.textContent = "読み込めませんでした（コードが途中で切れていないか確かめてください）"; }
+  });
+  $("sh_close").addEventListener("click", closeShareEditor);
+  setTimeout(() => { ta.focus(); ta.select(); }, 0);
+}
+function closeShareEditor() {
+  if (sharePanel) sharePanel.remove();
+  sharePanel = null; G.modal = false; cv.focus();
+}
+
+
+/* =====================================================================
+   設定の保存・読み込み（名前をつけて何個でも保存／ファイルに書き出し）
+   ===================================================================== */
+const SLOT_KEY = SAVE_KEY + "_slots";
+function loadSlots() { try { const a = JSON.parse(localStorage.getItem(SLOT_KEY) || "[]"); return Array.isArray(a) ? a : []; } catch (e) { return []; } }
+function saveSlots(a) { try { localStorage.setItem(SLOT_KEY, JSON.stringify(a)); return true; } catch (e) { return false; } }
+const escHtml = t => String(t).replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]));
+function nowText() { const d = new Date(), z = n => String(n).padStart(2, "0"); return `${d.getFullYear()}/${z(d.getMonth() + 1)}/${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`; }
+
+// 「配置だけ読み込む」で使う項目（ブロックの数・大きさ・固さ、壁、手で置いた壁・線・空きマス）
+const LAYOUT_KEYS = ["cols", "rows", "cw", "ch", "hpTop", "hpBottom", "wallShape", "wallKind", "wallSize", "presetWall",
+                     "breakHp", "customWalls", "customEdges", "customHp"];
+function applyLayout(obj) {
+  pushUndo();
+  for (const k of LAYOUT_KEYS) if (k in obj) S[k] = clone(obj[k]);
+  saveSoon();
+  if (G.state === "edit") { G.state = "title"; buildBlocks(); startEdit(); }
+  else { G.menu = null; newRound(true); }
+}
+let slotPanel = null;
+function openSlotEditor() {
+  if (slotPanel || sharePanel || melodyPanel) return;
+  G.modal = true; G.held.clear(); stopHold();
+  const wrap = document.createElement("div");
+  wrap.style.cssText = "position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.35);z-index:10;font-family:" + FONT;
+  const w = Math.min(560, G.W - 12);
+  wrap.innerHTML = `
+  <div style="width:${w}px;max-height:${G.H - 12}px;overflow:auto;background:#1E1E28;border:2px solid #fff;color:#fff;padding:12px 14px;box-sizing:border-box;font-size:12px;line-height:1.6">
+    <div style="font-size:17px;font-weight:bold;text-align:center;margin-bottom:6px">設定の保存・読み込み</div>
+    <div>今の設定（ブロック・玉・壁・手で置いた壁・メロディなど全部）に名前をつけて保存できます。いくつでも保存できます。<br>
+      「全部読込」は全部の設定を、「配置だけ」はブロックの数・大きさ・固さと壁（手で置いた壁・線・空きマス）だけを読み込みます。</div>
+    <div style="display:flex;gap:6px;margin:6px 0">
+      <input id="sl_name" maxlength="40" placeholder="名前（例：本番用）" style="flex:1;min-width:0;padding:4px 6px;font-size:13px">
+      <button id="sl_save" style="padding:5px 12px;font-weight:bold">保存</button>
+    </div>
+    <div id="sl_info" style="min-height:18px;color:#7CFF8A"></div>
+    <div id="sl_list" style="border-top:1px solid #556;margin-top:2px"></div>
+    <div style="border-top:1px solid #556;margin-top:10px;padding-top:8px">
+      <div style="font-weight:bold">ファイルで保存する</div>
+      <div style="color:#aab">ローカルのHTMLとGitHubのURLでは、保存場所が別々です。ファイルにしておけば、どちらでも読み込めます。</div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px">
+        <button id="sl_export" style="padding:5px 10px">今の設定をファイルに書き出す</button>
+        <button id="sl_import" style="padding:5px 10px">ファイルから読み込む</button>
+        <input id="sl_file" type="file" accept=".json,application/json" style="display:none">
+      </div>
+      <div style="color:#aab">※ OBS の中ではファイルの保存・選択ができないことがあります。そのときはブラウザ（Chrome など）でこのページを開いて使ってください。</div>
+    </div>
+    <div style="color:#aab;margin-top:8px">※ 読み込むと、今の設定は上書きされます（Ctrl+Z で1つ戻せます）。</div>
+    <div style="display:flex;justify-content:flex-end;margin-top:10px"><button id="sl_close" style="padding:6px 16px">閉じる</button></div>
+  </div>`;
+  document.body.appendChild(wrap);
+  slotPanel = wrap;
+  const $ = id => wrap.querySelector("#" + id);
+  const info = $("sl_info"), nameIn = $("sl_name");
+  const say = (msg, col) => { info.style.color = col || "#7CFF8A"; info.textContent = msg; };
+  let armDel = -1;
+  const render = () => {
+    const slots = loadSlots();
+    if (!slots.length) { $("sl_list").innerHTML = '<div style="color:#aab;padding:6px 0">まだ保存した設定はありません</div>'; return; }
+    $("sl_list").innerHTML = slots.map((sl, i) => `
+      <div style="display:flex;align-items:center;gap:6px;padding:5px 0;border-bottom:1px solid #334">
+        <div style="flex:1;min-width:0"><div style="font-weight:bold;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(sl.name)}</div>
+          <div style="color:#aab;font-size:11px">${escHtml(sl.time || "")}　${sl.data ? `${sl.data.cols}×${sl.data.rows}` : ""}</div></div>
+        <button data-a="load" data-i="${i}" style="padding:4px 8px;font-weight:bold">全部読込</button>
+        <button data-a="layout" data-i="${i}" style="padding:4px 8px">配置だけ</button>
+        <button data-a="over" data-i="${i}" style="padding:4px 8px">上書き</button>
+        <button data-a="del" data-i="${i}" style="padding:4px 8px;${armDel === i ? "background:#c33;color:#fff" : ""}">${armDel === i ? "本当に削除" : "削除"}</button>
+      </div>`).join("");
+  };
+  $("sl_list").addEventListener("click", e => {
+    const bt = e.target.closest("button"); if (!bt) return;
+    const i = +bt.dataset.i, a = bt.dataset.a, slots = loadSlots(), sl = slots[i]; if (!sl) return;
+    if (a !== "del") armDel = -1;
+    if (a === "load") {
+      const wasEdit = G.state === "edit";
+      closeSlotEditor(); applySettings(sl.data || {});
+      if (wasEdit) startEdit();
+      toast(`「${sl.name}」を読み込みました`, 2); return;
+    }
+    if (a === "layout") { closeSlotEditor(); applyLayout(sl.data || {}); toast(`「${sl.name}」のブロック・壁の配置を読み込みました`, 2); return; }
+    if (a === "over") { sl.data = clone(S); sl.time = nowText(); if (saveSlots(slots)) say(`「${sl.name}」に今の設定を上書きしました`); else say("保存できませんでした", "#FF8A8A"); }
+    if (a === "del") {
+      if (armDel !== i) { armDel = i; say("もう一度押すと削除します", "#FFD34E"); }
+      else { slots.splice(i, 1); saveSlots(slots); armDel = -1; say(`「${sl.name}」を削除しました`); }
+    }
+    render();
+  });
+  const doSave = () => {
+    const name = nameIn.value.trim() || `設定 ${nowText()}`;
+    const slots = loadSlots(), same = slots.findIndex(sl => sl.name === name);
+    const item = { name, time: nowText(), data: clone(S) };
+    if (same >= 0) slots[same] = item; else slots.unshift(item);
+    if (saveSlots(slots)) say(same >= 0 ? `「${name}」を上書き保存しました` : `「${name}」で保存しました`);
+    else say("保存できませんでした（容量がいっぱいかもしれません）", "#FF8A8A");
+    nameIn.value = ""; armDel = -1; render();
+  };
+  $("sl_save").addEventListener("click", doSave);
+  nameIn.addEventListener("keydown", e => { e.stopPropagation(); if (e.key === "Enter") doSave(); if (e.key === "Escape") closeSlotEditor(); });
+  $("sl_export").addEventListener("click", () => {
+    try {
+      const blob = new Blob([JSON.stringify({ app: "ohirome_breakout", settings: S }, null, 1)], { type: "application/json" });
+      const a = document.createElement("a"), d = new Date(), z = n => String(n).padStart(2, "0");
+      a.href = URL.createObjectURL(blob);
+      a.download = `ブロック崩し設定_${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}_${z(d.getHours())}${z(d.getMinutes())}.json`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+      say("ファイルに書き出しました（ダウンロードフォルダを見てください）");
+    } catch (e) { say("書き出せませんでした", "#FF8A8A"); }
+  });
+  $("sl_import").addEventListener("click", () => $("sl_file").click());
+  $("sl_file").addEventListener("change", async e => {
+    const f = e.target.files && e.target.files[0]; if (!f) return;
+    try {
+      const obj = JSON.parse(await f.text());
+      const data = obj && obj.settings && typeof obj.settings === "object" ? obj.settings : obj;
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error();
+      closeSlotEditor(); applySettings(data); toast("ファイルの設定を読み込みました", 2);
+    } catch (err) { say("このファイルは読み込めませんでした", "#FF8A8A"); }
+    e.target.value = "";
+  });
+  $("sl_close").addEventListener("click", closeSlotEditor);
+  render();
+  setTimeout(() => nameIn.focus(), 0);
+}
+function closeSlotEditor() {
+  if (slotPanel) slotPanel.remove();
+  slotPanel = null; G.modal = false; cv.focus();
+}
+
+/* =====================================================================
+   メニュー（Esc）
+   ===================================================================== */
+const MENU_MAIN = ["続ける", "玉だけリセット", "リセット", "オプション", "タイトル画面に戻る"];
+const MENU_OPTION = ["音量", "音色", "効果音", "バーの速さ（キー）", "バーの長さ", "バーの太さ", "ガイド線の長さ", "アイテムの出る確率",
+                     "ボールの最大数", "お披露目の紙吹雪", "玉が当たったときの音", "設定の保存・読み込み", "設定を共有（書き出し・読み込み）",
+                     "設定を初期値に戻す", "戻る"];
+const ADJUST = {
+  "バーの速さ（キー）": [() => `${S.paddleSpeed}`, s => { S.paddleSpeed = clamp(S.paddleSpeed + 50 * s, 50, 5000); }],
+  "音色": [() => S.soundTone === 1 ? "ファミコン風" : "やさしい", s => { S.soundTone = S.soundTone === 1 ? 0 : 1; Snd.play("paddle"); }],
+  "音量": [() => `${S.volume}%`, s => { S.volume = clamp(S.volume + s, 0, 100); if (S.volume > 0) S.soundOn = true; Snd.play("paddle"); }],
+  "バーの長さ": [() => `${Math.round(S.paddleLenMul * 100)}%`, s => { S.paddleLenMul = Math.round(clamp(S.paddleLenMul + 0.1 * s, 0.2, 5) * 100) / 100; }],
+  "バーの太さ": [() => `${S.paddleH}px`, s => { S.paddleH = clamp(S.paddleH + 2 * s, 2, 40); }],
+  "ガイド線の長さ": [() => `${S.guideLen}px`, s => { S.guideLen = clamp(S.guideLen + 60 * s, 0, 5000); if (S.guideLen > 0) S.guideOn = true; }],
+  "アイテムの出る確率": [() => `${S.itemRate}%`, s => { S.itemRate = clamp(S.itemRate + s, 0, 100); }],
+  "ボールの最大数": [() => `${S.maxBalls}個`, s => { S.maxBalls = clamp(S.maxBalls + 10 * s, 1, 2000); }],
+};
+const menuItems = () => G.menu === "main" ? MENU_MAIN : MENU_OPTION;
+function openMenu() { G.menu = "main"; G.menuIndex = 0; G.held.clear(); }
+function menuAdjust(name, s) { ADJUST[name][1](s); saveSoon(); }
+function menuActivate() {
+  const name = menuItems()[G.menuIndex];
+  if (name === "続ける") G.menu = null;
+  else if (name === "玉だけリセット") {
+    // ブロックはそのまま、玉とアイテムだけ消して、バーの上に玉を1つ出し直す（玉が挟まったときなど用）
+    G.menu = null; G.held.clear();
+    if (G.state === "play") {
+      G.balls = []; G.items = []; G.respawnAt = 0; G.pierce = false; addStuckBall();
+      toast("玉だけリセットしました（ブロックはそのまま）", 2);
+    }
+  }
+  else if (name === "設定を共有（書き出し・読み込み）") { G.menu = null; openShareEditor(); }
+  else if (name === "設定の保存・読み込み") { G.menu = null; openSlotEditor(); }
+  else if (name === "リセット") {
+    G.menu = null; G.held.clear();
+    if (G.state === "title" || G.state === "edit") buildBlocks();
+    else { newRound(false); toast("リセットしました（最初からやり直し）", 2); }
+  } else if (name === "オプション") { G.menu = "option"; G.menuIndex = 0; }
+  else if (name === "タイトル画面に戻る") { G.menu = null; G.held.clear(); newRound(true); }
+  else if (name === "効果音") { S.soundOn = !S.soundOn; if (S.soundOn) Snd.play("paddle"); saveSoon(); }
+  else if (name === "お披露目の紙吹雪") { S.confetti = !S.confetti; saveSoon(); }
+  else if (name === "玉が当たったときの音") { G.menu = null; openMelodyEditor(); }
+  else if (name === "設定を初期値に戻す") {
+    if (confirm2("defaults", "もう一度選ぶと、すべての設定が初期値に戻ります")) {
+      pushUndo(); S = clone(DEFAULTS); saveSoon(); G.menu = null; newRound(true); toast("設定を初期値に戻しました", 2);
+    }
+  } else if (name === "戻る") { G.menu = "main"; G.menuIndex = MENU_MAIN.indexOf("オプション"); }
+}
+function menuKey(k) {
+  const n = menuItems().length;
+  const sel = menuItems()[G.menuIndex];
+  if (k === "escape") { if (G.menu === "option") { G.menu = "main"; G.menuIndex = MENU_MAIN.indexOf("オプション"); } else G.menu = null; }
+  else if (k === "arrowup" || k === "w") G.menuIndex = (G.menuIndex - 1 + n) % n;
+  else if (k === "arrowdown" || k === "s") G.menuIndex = (G.menuIndex + 1) % n;
+  else if (k === "enter" || k === " ") menuActivate();
+  else if (["arrowleft", "a", "arrowright", "d"].includes(k) && G.menu === "option" && ADJUST[sel])
+    menuAdjust(sel, (k === "arrowright" || k === "d") ? 1 : -1);
+}
+function drawMenu() {
+  G.rects = [];
+  const items = menuItems(), bw = Math.min(420, G.W - 8);
+  const ih = Math.floor(clamp((G.H - 140) / items.length - 8, 20, 48));
+  const bh = 76 + items.length * (ih + 8) + 34;
+  const x0 = (G.W - bw) / 2, y0 = (G.H - bh) / 2;
+  box(x0, y0, bw, bh, "rgba(30,30,40,0.97)", "#FFFFFF", 2);
+  text(G.menu === "main" ? "メニュー" : "オプション", G.W / 2, y0 + 32, 20);
+  items.forEach((name, i) => {
+    const iy = y0 + 64 + i * (ih + 8), ix0 = x0 + 26, ix1 = x0 + bw - 26, on = i === G.menuIndex, cy = iy + ih / 2;
+    box(ix0, iy, ix1 - ix0, ih, on ? "#3A3550" : "#2A2A36", on ? "#FFD34E" : "#777788", on ? 3 : 1);
+    G.rects.push(["item", i, ix0, iy, ix1 - ix0, ih]);
+    if (ADJUST[name]) {
+      text(name, ix0 + 16, cy, 14, "#FFFFFF", "left", true, ix1 - 170 - (ix0 + 16));
+      text("◀", ix1 - 140, cy, 15, "#FFD34E"); text("▶", ix1 - 24, cy, 15, "#FFD34E");
+      G.rects.push(["adj", [name, -1], ix1 - 160, iy, 40, ih], ["adj", [name, 1], ix1 - 44, iy, 40, ih]);
+      if (name === "音量") {
+        box(ix1 - 120, cy - 5, 76, 10, "#44445A");
+        if (S.volume > 0) box(ix1 - 120, cy - 5, 76 * S.volume / 100, 10, "#FFD34E");
+        text(ADJUST[name][0](), ix1 - 166, cy, 13, "#FFFFFF", "right");
+      } else text(ADJUST[name][0](), ix1 - 82, cy, 13);
+    } else if (name === "玉が当たったときの音") {
+      text(name, ix0 + 16, cy, 14, "#FFFFFF", "left", true, (ix1 - ix0) * 0.55);
+      text(melodyLabel() + " ▸", ix1 - 16, cy, 13, "#FFD34E", "right", true, (ix1 - ix0) * 0.4);
+    } else if (name === "効果音" || name === "お披露目の紙吹雪") {
+      const on = name === "効果音" ? S.soundOn : S.confetti;
+      text(name, ix0 + 16, cy, 14, "#FFFFFF", "left");
+      text(on ? "ON" : "OFF", ix1 - 16, cy, 14, on ? "#7CFF8A" : "#FF7A7A", "right");
+    } else text(name, (ix0 + ix1) / 2, cy, 15);
+  });
+  text(G.menu === "main" ? "↑ ↓ で選ぶ　Enter で決定　Esc で閉じる" : "↑ ↓ で選ぶ　← → で変える　Esc で戻る",
+       G.W / 2, y0 + bh - 18, 11, "#DDDDEE", "center", false);
+}
+function menuMouse(x, y, click) {
+  const h = hitRect(x, y); if (!h) return;
+  const [kind, v] = h;
+  // 押しっぱなしにすると、1秒後から5ずつ（音量）に速くなる
+  if (kind === "adj") { if (click) startHold(el => menuAdjust(v[0], v[1] * (v[0] === "音量" && el > 1 ? 5 : 1))); return; }
+  G.menuIndex = v;
+  if (click) menuActivate();
+}
+
+/* =====================================================================
+   操作説明（H）
+   ===================================================================== */
+const HELP = [
+  ["← → / A D", "バーを動かす（Shift で速く）"], ["マウス", "左右に動かすとバーがついてくる（M で ON/OFF）"],
+  ["Space / クリック", "ボールを発射（一時停止中なら再開）"], ["Z / X・ホイール", "発射の角度を左 / 右に"],
+  ["B", "ボールを1個増やす"], ["N", "貫通ボール ON/OFF"], ["↑ / ↓", "ボールを速く / 遅く"],
+  ["Q / E", "バーを短く / 長く"], ["Shift+Q / Shift+E", "バーを細く / 太く（[ / ] でも）"],
+  ["K / L", "ガイド線を短く / 長く"], ["O", "ブロックを1個だけ開ける"],
+  ["Ctrl + Enter", "残りを全部開けてお披露目（2回押し）"], ["P", "一時停止 / 再開"],
+  ["G / T", "ガイド線 / 公開率の表示 ON/OFF"], ["S / C", "効果音 / 完成メッセージ ON/OFF"],
+  ["－ / ＋", "効果音の音量"], ["R", "最初からやり直し（2回押し）"],
+  ["Ctrl + Z / Y", "タイトル画面・編集で 1つ戻す / やり直す"],
+  ["アイテム", "×2・×3・+3 をバーで取るとボールが増える"],
+  ["玉の音", "メニュー →「オプション」で、当たったときのメロディを入力・読み込み"], ["F2", "透明チェック用の市松模様（確認用）"],
+  ["H / F1", "この説明を出す / 消す"], ["Esc", "メニュー（続ける・玉だけリセット・リセット・オプション・タイトル）"],
+];
+function drawHelp() {
+  const lh = clamp((G.H - 100) / HELP.length, 14, 24), bw = Math.min(600, G.W - 8), bh = lh * HELP.length + 64;
+  const keyW = Math.min(170, bw * 0.36);
+  const x0 = (G.W - bw) / 2, y0 = Math.max(6, (G.H - bh) / 2);
+  box(x0, y0, bw, bh, "rgba(30,30,40,0.97)", "#FFFFFF", 2);
+  text("操作説明（H でとじる）", G.W / 2, y0 + 22, 15);
+  HELP.forEach(([k, d], i) => {
+    const yy = y0 + 50 + i * lh;
+    text(k, x0 + 12, yy, Math.min(13, lh - 3), "#FFD34E", "left", true, keyW - 16);
+    text(d, x0 + 12 + keyW, yy, Math.min(13, lh - 3), "#FFFFFF", "left", false, bw - keyW - 24);
+  });
+}
+
+/* =====================================================================
+   描画
+   ===================================================================== */
+let showMsg = true;
+function draw() {
+  ctx.clearRect(0, 0, G.W, G.H);       // 全部を「透明」に戻す（クロマキー不要）
+  ctx.drawImage(layer, 0, 0, G.W, G.H);
+  for (const p of G.particles) { ctx.fillStyle = p.color; ctx.fillRect(p.x - p.s * p.w, p.y - p.s, p.s * 2 * p.w, p.s * 2); }
+  for (const it of G.items) {
+    ctx.fillStyle = ITEM_STYLE[it.kind]; ctx.strokeStyle = "#FFFFFF"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.ellipse(it.x, it.y, it.w, it.h, 0, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    text(it.kind, it.x, it.y, 10);
+  }
+  // 玉が跳ね返る場所の枠（左・右・上）
+  if (S.frameOn === 0 && G.state !== "title") {
+    const L = leftWall(), R = rightWall(), y1 = G.paddleY + S.paddleH + 6;
+    ctx.lineWidth = 4; ctx.strokeStyle = "rgba(0,0,0,0.6)";
+    ctx.beginPath(); ctx.moveTo(L + 1, y1); ctx.lineTo(L + 1, 1); ctx.lineTo(R - 1, 1); ctx.lineTo(R - 1, y1); ctx.stroke();
+    ctx.lineWidth = 2; ctx.strokeStyle = "rgba(255,255,255,0.9)";
+    ctx.beginPath(); ctx.moveTo(L + 1, y1); ctx.lineTo(L + 1, 1); ctx.lineTo(R - 1, 1); ctx.lineTo(R - 1, y1); ctx.stroke();
+  }
+  if (G.state === "play") {
+    const pw = paddleW();
+    box(G.px - pw / 2, G.paddleY, pw, S.paddleH, "#FFFFFF", "#000000", 2);
+    const gp = guidePath();
+    if (gp) {
+      const { pts, hit, hitAt } = gp, col = G.pierce ? "#FF5A36" : "#FFFFFF";
+      const main = hit ? pts.slice(0, hitAt + 1) : pts, rest = hit ? pts.slice(hitAt) : [];
+      ctx.lineWidth = S.guideWidth; ctx.strokeStyle = col; ctx.setLineDash([6, 6]);
+      ctx.beginPath(); ctx.moveTo(...main[0]); for (const p of main.slice(1)) ctx.lineTo(...p); ctx.stroke();
+      if (rest.length > 1) {   // 当たった後の跳ね返る向き（うすく）
+        ctx.globalAlpha = 0.45; ctx.setLineDash([3, 5]);
+        ctx.beginPath(); ctx.moveTo(...rest[0]); for (const p of rest.slice(1)) ctx.lineTo(...p); ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+      ctx.setLineDash([]);
+      // 跳ね返る所に小さな点
+      ctx.fillStyle = col;
+      for (let i = 1; i < main.length - 1; i++) { ctx.beginPath(); ctx.arc(main[i][0], main[i][1], Math.max(1.5, S.guideWidth), 0, Math.PI * 2); ctx.fill(); }
+      if (hit) {
+        // 最初に当たるブロックを黄色い枠で、当たる位置に玉の形を出す
+        const x = G.ix + hit.ci * S.cw, y = G.iy + hit.ri * S.ch;
+        ctx.strokeStyle = "#FFD34E"; ctx.lineWidth = 2; ctx.strokeRect(x - 1, y - 1, S.cw + 2, S.ch + 2);
+        ctx.beginPath(); ctx.arc(hit.x, hit.y, S.ballR, 0, Math.PI * 2); ctx.stroke();
+      }
+    }
+    ctx.fillStyle = G.pierce ? "#FF5A36" : "#FFFFFF"; ctx.strokeStyle = "#000"; ctx.lineWidth = Math.min(2, S.ballR / 2 + 0.5);
+    for (const b of G.balls) { ctx.beginPath(); ctx.arc(b.x, b.y, S.ballR, 0, Math.PI * 2); ctx.fill(); ctx.stroke(); }
+    if (S.hintOn && !G.launchedOnce)
+      outlined(`${S.mouseOn ? "← → / A D / マウスで移動" : "← → / A D で移動"}　Z / X・ホイールで角度　${S.mouseOn ? "スペース / クリック" : "スペース"}で発射　H：操作説明`,
+               G.W / 2, G.paddleY - 34, 13);
+    if (G.paused) outlined("一時停止中（P で再開）", G.W / 2, G.H / 2, 28);
+  }
+  if (G.state === "clear" && showMsg && S.msg && G.opened >= G.total) {
+    // ブロックの下のすき間の真ん中に、行ごとに中央寄せで出す
+    const lines = S.msg.split("\n"), top = Math.min(G.iy + G.ah, G.H - 60), mid = (top + G.H) / 2;
+    const size = clamp((G.H - top - 16) / lines.length / 1.25, 16, 40);
+    lines.forEach((ln, i) => gamingText(ln, G.W / 2, mid + (i - (lines.length - 1) / 2) * size * 1.25, size, i * 7));
+  }
+  if (S.showPct && G.total && G.state !== "title" && G.state !== "edit")
+    outlined(`公開 ${G.opened >= G.total ? 100 : Math.floor(G.opened * 100 / G.total)}%`, G.W - 12, 16, 18, "right");
+  if (G.state === "edit") drawEdit();
+  const t = now();
+  if (G.bigToast && t < G.bigToast.until) outlined(G.bigToast.text, G.W / 2, G.H / 2, 40);
+  if (G.state === "title" && !G.menu) drawTitle();
+  if (G.state === "title" && !G.menu) outlined(`ver ${APP_VERSION}`, G.W - 6, G.H - 8, 10, "right", "#AAAAAA");
+  if (G.help) drawHelp();
+  if (G.menu) drawMenu();
+  if (G.toast && t < G.toast.until) outlined(G.toast.text, G.W / 2, G.H - 12, 12);
+  if (t < G.flashUntil) { ctx.fillStyle = "#FFFFFF"; ctx.fillRect(0, 0, G.W, G.H); }
+}
+
+/* =====================================================================
+   操作（キー・マウス）
+   ===================================================================== */
+function keyName(e) {
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key.toLowerCase();
+  return k === "spacebar" ? " " : k;
+}
+addEventListener("keydown", e => {
+  Snd.ensure();
+  const k = keyName(e), ctrl = e.ctrlKey || e.metaKey;
+  if (G.modal) { if (k === "escape") { closeMelodyEditor(); closeShareEditor(); closeSlotEditor(); } return; }   // メロディ入力中は、ゲームの操作をしない
+  if ([" ", "arrowup", "arrowdown", "arrowleft", "arrowright", "tab", "f1", "f2"].includes(k)) e.preventDefault();
+  if (k === "f2") { document.body.classList.toggle("checker"); return; }
+  if (G.menu) { menuKey(k); return; }
+  if (ctrl && (k === "z" || k === "y") && (G.state === "title" || G.state === "edit")) { e.preventDefault(); undo(k === "y"); return; }
+  if (G.state === "edit") { editKey(k); return; }
+  if (G.state === "title" && G.inputBuf !== null) { titleKey(k, e); return; }
+  if (k === "escape") { if (G.help) G.help = false; else openMenu(); return; }
+  if (k === "-" || k === "subtract") { menuAdjust("音量", -1); toast(`音量 ${S.volume}%`); return; }
+  if (k === "+" || k === ";" || k === "=" || k === "add") { menuAdjust("音量", 1); toast(`音量 ${S.volume}%`); return; }
+  if (k === "h" || k === "f1") { G.help = !G.help; return; }
+  if (G.state === "title") { titleKey(k, e); return; }
+  if (["arrowleft", "arrowright", "a", "d", "shift", "z", "x"].includes(k)) { G.held.add(k); return; }
+  if (k === "p" || (k === " " && G.paused)) { if (G.state === "play") G.paused = !G.paused; return; }
+  if (e.repeat) return;
+  switch (k) {
+    case " ": launch(); break;
+    case "b": addBall(); break;
+    case "n": G.pierce = !G.pierce; toast(G.pierce ? "貫通ボール ON" : "貫通ボール OFF"); break;
+    case "arrowup": S.speed = clamp(S.speed + 10, 10, 2000); renormAll(); toast(`玉の速さ ${S.speed}%`); saveSoon(); break;
+    case "arrowdown": S.speed = clamp(S.speed - 10, 10, 2000); renormAll(); toast(`玉の速さ ${S.speed}%`); saveSoon(); break;
+    case "q": case "e":
+      if (e.shiftKey) { menuAdjust("バーの太さ", k === "q" ? -1 : 1); toast(`バーの太さ ${S.paddleH}px`); }
+      else { menuAdjust("バーの長さ", k === "q" ? -1 : 1); toast(`バーの長さ ${Math.round(S.paddleLenMul * 100)}%`); }
+      break;
+    case "[": case "]": menuAdjust("バーの太さ", k === "[" ? -1 : 1); toast(`バーの太さ ${S.paddleH}px`); break;
+    case "k": case "l": menuAdjust("ガイド線の長さ", k === "k" ? -1 : 1); toast(`ガイド線の長さ ${S.guideLen}px`); break;
+    case "g": S.guideOn = !S.guideOn; toast(S.guideOn ? "ガイド線 ON" : "ガイド線 OFF"); saveSoon(); break;
+    case "t": S.showPct = !S.showPct; saveSoon(); break;
+    case "s": S.soundOn = !S.soundOn; toast(S.soundOn ? "効果音 ON" : "効果音 OFF"); saveSoon(); break;
+    case "c": showMsg = !showMsg; toast(showMsg ? "完成メッセージ ON" : "完成メッセージ OFF"); break;
+    case "m": S.mouseOn = !S.mouseOn; G.mouseX = null; toast(S.mouseOn ? "マウス操作 ON（クリックで発射）" : "マウス操作 OFF"); saveSoon(); break;
+    case "o": openRandom(); break;
+    case "enter": if (ctrl && G.state === "play" && confirm2("all", "もう一度 Ctrl+Enter で残りを全部開けます")) finale(); break;
+    case "r": if (confirm2("reset", "もう一度 R で最初からやり直します")) { newRound(false); toast("最初からやり直しました"); } break;
+  }
+});
+addEventListener("keyup", e => G.held.delete(keyName(e)));
+addEventListener("blur", () => { G.held.clear(); stopHold(); });
+function renormAll() { for (const b of G.balls) if (!b.stuck) normalize(b); }
+
+function pos(e) { const r = cv.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+cv.addEventListener("contextmenu", e => e.preventDefault());
+cv.addEventListener("mousemove", e => {
+  const [x, y] = pos(e);
+  G.mouseY = y;
+  if (G.menu) { menuMouse(x, y, false); return; }
+  if (G.state === "edit") { G.mouseX = x; G.hover = true; dragMove(x, y, e.shiftKey); return; }
+  if (G.state === "title") { titleMouse(x, y, false); return; }
+  if (S.mouseOn) G.mouseX = x;
+});
+cv.addEventListener("mousedown", e => {
+  if (G.modal) return;
+  Snd.ensure(); cv.focus();
+  const [x, y] = pos(e);
+  if (G.menu) { if (e.button === 0) menuMouse(x, y, true); return; }
+  if (G.state === "edit") { dragBegin(x, y, e.button === 2, e.shiftKey); return; }
+  if (G.state === "title") { if (e.button === 0) titleMouse(x, y, true); return; }
+  if (e.button === 0 && S.mouseOn) { if (G.paused) G.paused = false; else launch(); }
+});
+addEventListener("mouseup", e => {
+  stopHold();
+  if (G.state === "edit" && G.drag) { const [x, y] = pos(e); dragEnd(x, y); }
+});
+cv.addEventListener("mouseleave", () => { G.hover = false; });
+cv.addEventListener("wheel", e => {
+  if (G.state === "title" && !G.menu && !G.modal) {
+    // タイトル画面：項目をスクロール
+    const n = TITLE_ROWS.length, vis = G.titleVis;
+    G.titleScroll = clamp(G.titleScroll + (e.deltaY > 0 ? 2 : -2), 0, Math.max(0, n - vis));
+    if (G.titleIndex < n) G.titleIndex = clamp(G.titleIndex, G.titleScroll, G.titleScroll + vis - 1);
+    e.preventDefault(); return;
+  }
+  if (G.state === "play" && !G.menu && G.balls.some(b => b.stuck)) {
+    G.aim = clamp(G.aim + (e.deltaY > 0 ? 3 : -3), -65, 65); e.preventDefault();
+  }
+}, { passive: false });
+
+/* =====================================================================
+   起動
+   ===================================================================== */
+let lastT = performance.now();
+function loop(t) {
+  const dt = Math.min(0.05, (t - lastT) / 1000); lastT = t;
+  try {
+    if (!G.paused && !G.menu && !G.modal) {
+      if (G.state === "play") update(dt);
+      updateParticles(dt);
+    }
+    draw();
+  } catch (err) { console.error(err); }
+  requestAnimationFrame(loop);
+}
+applyUrlSettings();   // URL に #s=コード が付いていたら、その設定にする（初めてのときだけ）
+loadSettings();
+addEventListener("resize", resize);
+resize();
+newRound(true);
+cv.focus();
+requestAnimationFrame(loop);
+
+</script>
+</body>
+</html>
