@@ -39,18 +39,18 @@ const PRESET_WALL = ["壊れない", "壊せる"];
 
 // ---- 初期設定（「設定を初期値に戻す」でこの値に戻る） ----
 const DEFAULTS = {
-  cols: 20, rows: 100, cw: 20, ch: 8,        // ブロックの数・大きさ
-  speed: 100, ballR: 3, baseSpeed: 480,      // 玉（速さは baseSpeed の何%か）
-  itemRate: 10, maxBalls: 50,               // アイテム
+  cols: 30, rows: 40, cw: 20, ch: 12,        // ブロックの数・大きさ
+  speed: 400, ballR: 2, baseSpeed: 480,      // 玉（速さは baseSpeed の何%か）
+  itemRate: 5, maxBalls: 500,               // アイテム
   hpTop: 1, hpBottom: 1,                     // ブロックの固さ
-  wallShape: 0, wallKind: 0, wallSize: 50, presetWall: 0, breakHp: 3,
+  wallShape: 4, wallKind: 0, wallSize: 50, presetWall: 0, breakHp: 3,
   customWalls: {}, customEdges: {}, customHp: {},   // 手で置いた壁・線・固さ
-  volume: 10, soundOn: true, soundTone: 0,   // 音色 0 = やさしい / 1 = ファミコン風（とがった音）
-  paddleW: 170, paddleLenMul: 1, paddleH: 14, paddleAngle: 70, paddleSpeed: 950,
-  guideOn: true, guideLen: 420, guideWidth: 2,
+  volume: 0, soundOn: true, soundTone: 0,   // 音色 0 = やさしい / 1 = ファミコン風（とがった音）
+  paddleW: 170, paddleLenMul: 0.7, paddleH: 14, paddleAngle: 70, paddleSpeed: 200,
+  guideOn: true, guideLen: 60, guideWidth: 2,
   showPct: true, milestones: true, hintOn: true, mouseOn: true,
   cornerKick: 0.6, lineW: 4, debris: true, debrisScale: 0.4, flash: true,
-  msg: "新衣装お披露目！\nおめでとう！", topMargin: 20, lane: 100, sidePad: 8, confetti: true,
+  msg: "新衣装お披露目！\nおめでとう！", topMargin: 20, lane: 60, sidePad: 20, confetti: true,
   bounceArea: 0,   // 0 = ブロックの幅で跳ね返る / 1 = 画面（ソース）の端で跳ね返る
   frameOn: 0,      // 0 = 跳ね返る場所に枠の線を表示する / 1 = 表示しない
   topColor: [255, 138, 200], bottomColor: [138, 180, 255], edgeColor: "rgba(255,255,255,0.9)",
@@ -971,7 +971,7 @@ function holdStep(i, el) {
   return big * 4;
 }
 
-const APP_VERSION = "2026-12-05 ガイド精密9";
+const APP_VERSION = "2026-12-05 初期設定11";
 function drawTitle() {
   G.rects = [];
   const n = TITLE_ROWS.length;
@@ -1797,10 +1797,11 @@ function closeSlotEditor() {
    メニュー（Esc）
    ===================================================================== */
 const MENU_MAIN = ["続ける", "玉だけリセット", "リセット", "オプション", "タイトル画面に戻る"];
-const MENU_OPTION = ["音量", "音色", "効果音", "バーの速さ（キー）", "バーの長さ", "バーの太さ", "ガイド線の長さ", "アイテムの出る確率",
+const MENU_OPTION = ["音量", "音色", "効果音", "玉の速さ", "バーの速さ（キー）", "バーの長さ", "バーの太さ", "ガイド線の長さ", "アイテムの出る確率",
                      "ボールの最大数", "お披露目の紙吹雪", "玉が当たったときの音", "設定の保存・読み込み", "設定を共有（書き出し・読み込み）",
                      "設定を初期値に戻す", "戻る"];
 const ADJUST = {
+  "玉の速さ": [() => `${S.speed}%`, s => { S.speed = clamp(S.speed + 10 * s, 10, 2000); renormAll(); }],
   "バーの速さ（キー）": [() => `${S.paddleSpeed}`, s => { S.paddleSpeed = clamp(S.paddleSpeed + 50 * s, 50, 5000); }],
   "音色": [() => S.soundTone === 1 ? "ファミコン風" : "やさしい", s => { S.soundTone = S.soundTone === 1 ? 0 : 1; Snd.play("paddle"); }],
   "音量": [() => `${S.volume}%`, s => { S.volume = clamp(S.volume + s, 0, 100); if (S.volume > 0) S.soundOn = true; Snd.play("paddle"); }],
@@ -1888,7 +1889,7 @@ function menuMouse(x, y, click) {
   const h = hitRect(x, y); if (!h) return;
   const [kind, v] = h;
   // 押しっぱなしにすると、1秒後から5ずつ（音量）に速くなる
-  if (kind === "adj") { if (click) startHold(el => menuAdjust(v[0], v[1] * (v[0] === "音量" && el > 1 ? 5 : 1))); return; }
+  if (kind === "adj") { if (click) startHold(el => menuAdjust(v[0], v[1] * ((v[0] === "音量" || v[0] === "玉の速さ") && el > 1 ? 5 : 1))); return; }
   G.menuIndex = v;
   if (click) menuActivate();
 }
