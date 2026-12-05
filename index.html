@@ -750,7 +750,11 @@ function useItem(kind) {
   if (kind === "×2" || kind === "×3") {
     const n = kind === "×2" ? 2 : 3;
     if (!G.balls.some(b => !b.stuck)) launch();
-    for (const b of G.balls.filter(b => !b.stuck)) {
+    if (!G.balls.some(b => !b.stuck)) {
+      // 飛んでいるボールが1個もないとき：バーの上から、×2 なら2個・×3 なら3個出す
+      const angles = n === 2 ? [-15, 15] : [-30, 0, 30];
+      for (const a of angles) if (!newBall(G.px, G.paddleY - S.ballR - 1, a)) break;
+    } else for (const b of G.balls.filter(b => !b.stuck)) {
       const base = Math.atan2(b.vx, -b.vy) * 180 / Math.PI;
       for (let k = 1; k < n; k++) {
         const off = 15 * Math.floor((k + 1) / 2) * (k % 2 ? 1 : -1);
@@ -762,7 +766,8 @@ function useItem(kind) {
   }
   G.respawnAt = 0; G.launchedOnce = true;
   Snd.play("milestone");
-  toast(G.balls.length > before ? `${kind}！ ボール ${G.balls.length} 個` : `${kind}！（ボールはもう最大の ${S.maxBalls} 個です）`, 1.5, true);
+  toast(G.balls.length > before ? `${kind}！ ボール ${G.balls.length} 個`
+        : G.balls.length >= S.maxBalls ? `${kind}！（ボールはもう最大の ${S.maxBalls} 個です）` : `${kind}！`, 1.5, true);
 }
 
 /* ---- 破片・紙吹雪 ---- */
@@ -982,7 +987,7 @@ function holdStep(i, el) {
   return big * 4;
 }
 
-const APP_VERSION = "2026-12-05 固さ10回16";
+const APP_VERSION = "2026-12-06 アイテム修正17";
 function drawTitle() {
   G.rects = [];
   const n = TITLE_ROWS.length;
