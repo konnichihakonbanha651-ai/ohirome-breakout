@@ -87,7 +87,7 @@ const rand = (a, b) => a + Math.random() * (b - a);
 
 function blockFill(base, hp, maxhp) {
   if (maxhp <= 1) return base;
-  if (hp >= maxhp) return mixArr(base, BLACK, Math.min(0.5, 0.14 * (maxhp - 1)));
+  if (hp >= maxhp) return mixArr(base, BLACK, 0.62 * (1 - Math.pow(0.8, maxhp - 1)));   // 固いほど暗く（10回まで見分けやすく）
   return mixArr(base, WHITE, 0.45 * (1 - hp / maxhp));
 }
 
@@ -982,7 +982,7 @@ function holdStep(i, el) {
   return big * 4;
 }
 
-const APP_VERSION = "2026-12-05 数える範囲14";
+const APP_VERSION = "2026-12-05 固さ10回16";
 function drawTitle() {
   G.rects = [];
   const n = TITLE_ROWS.length;
@@ -1045,7 +1045,7 @@ function drawTitle() {
   box(G.W / 2 - 120, by, 240, 44, on ? "#FF5FA2" : "#B04878", on ? "#FFFFFF" : "#DDAACC", on ? 3 : 1);
   text("スタート", G.W / 2, by + 22, 18);
   G.rects.push(["start", n, G.W / 2 - 120, by, 240, 44]);
-  text("↑ ↓ で選ぶ　← → で変える（Shift で大きく）　Enter で決定　Esc でメニュー", G.W / 2, y0 + ph - 14, 10, "#DDDDEE", "center", false, pw - 16);
+  text("↑ ↓ で選ぶ　← → で変える（Shift で大きく）　Enter で決定　U で戻す　Esc でメニュー", G.W / 2, y0 + ph - 14, 10, "#DDDDEE", "center", false, pw - 16);
 }
 
 function titleStart() {
@@ -1157,10 +1157,11 @@ function undo(redo) {
    壁・ブロックを手で置く（編集画面）
    ===================================================================== */
 const EDIT_TOOLS = [
-  ["b1", "ブロック（1回）", "cell"], ["b2", "ブロック（2回）", "cell"], ["b3", "ブロック（3回）", "cell"],
+  ["b", "ブロック", "cell"],
   ["wf", "壊れない壁", "cell"], ["wb", "壊せる壁", "cell"], ["lf", "壊れない線", "edge"], ["lb", "壊せる線", "edge"],
   ["be", "ブロックを消す", "cell"], ["le", "線を消す", "edge"], ["ca", "数える範囲", "cell"],
 ];
+const EDIT_HP_MAX = 10;   // 手で置くブロックの固さ（何回で壊れるか）の上限
 const toolErases = () => ["be", "le"].includes(EDIT_TOOLS[G.editTool][0]);
 const toolKind = () => EDIT_TOOLS[G.editTool][2];
 
@@ -1170,7 +1171,7 @@ function startEdit() {
   S.customWalls = Object.fromEntries(G.wallCells);
   S.customEdges = Object.fromEntries(G.wallEdges);
   S.wallShape = WALL_SHAPES.indexOf("手で置く");
-  if (WALL_KINDS[S.wallKind] === "すき間に線" && toolKind() !== "edge") G.editTool = 5;
+  if (WALL_KINDS[S.wallKind] === "すき間に線" && toolKind() !== "edge") G.editTool = 3;
   G.state = "edit"; G.drag = null;
   buildBlocks(); saveSoon();
 }
@@ -1200,7 +1201,7 @@ function toolHas(target) {
   if (key === "ca") return !!S.countArea[target];
   if (key === "be") return !(target in S.customWalls) && S.customHp[target] === 0;
   if (key === "le") return false;
-  if (key[0] === "b") return !(target in S.customWalls) && S.customHp[target] === +key[1];
+  if (key === "b") return !(target in S.customWalls) && (S.customHp[target] || 0) === (G.editHp || 1);
   if (key[0] === "w") return S.customWalls[target] === (key === "wf" ? "fixed" : "break");
   return S.customEdges[target] === (key === "lf" ? "fixed" : "break");
 }
@@ -1216,9 +1217,9 @@ function toolApply(target, want) {
   if (key[0] === "l") {
     if (!edgeOk(target)) return;
     if (want) S.customEdges[target] = key === "lf" ? "fixed" : "break"; else delete S.customEdges[target];
-  } else if (key[0] === "b") {
+  } else if (key === "b") {
     delete S.customWalls[target];
-    if (want) S.customHp[target] = +key[1]; else delete S.customHp[target];
+    if (want) S.customHp[target] = G.editHp || 1; else delete S.customHp[target];
   } else {
     if (want) S.customWalls[target] = key === "wf" ? "fixed" : "break"; else delete S.customWalls[target];
   }
@@ -1255,7 +1256,7 @@ function dragTargets(d) {
 }
 // 編集画面の下に並ぶボタン（道具7つ ＋ 完了）
 // 道具の短い名前（ボタン用）
-const EDIT_SHORT = ["ブロック1回", "ブロック2回", "ブロック3回", "壊れない壁", "壊せる壁", "壊れない線", "壊せる線", "ブロック消す", "線を消す", "数える範囲"];
+const EDIT_SHORT = ["ブロック", "壊れない壁", "壊せる壁", "壊れない線", "壊せる線", "ブロック消す", "線を消す", "数える範囲"];
 const EDIT_BAR_H = 84;
 // 道具ボタンの帯の位置：ブロックの下にすき間があればそこ。なければ画面の下（「上へ」で上に移せる）
 function editBarTop() {
@@ -1266,7 +1267,9 @@ function editBarTop() {
 const editBarFloats = () => G.iy + G.ah + 4 + EDIT_BAR_H > G.H;   // ブロックに重なる位置にあるか
 function editButtons() {
   const T = editBarTop(), out = [];
-  const items = EDIT_TOOLS.map((t, i) => ({ i, label: `${(i + 1) % 10} ${EDIT_SHORT[i] || t[1]}` }));
+  const items = EDIT_TOOLS.map((t, i) => ({ i, label: i === 0 ? `1 ブロック${G.editHp || 1}回 ◀▶` : `${i + 1} ${EDIT_SHORT[i] || t[1]}` }));
+  items.push({ i: -4, label: "↶ 戻す" });
+  items.push({ i: -5, label: "↷ やり直す" });
   items.push({ i: -2, label: "保存・読込" });
   if (editBarFloats()) items.push({ i: -3, label: G.editBarUp ? "▼ 下へ" : "▲ 上へ" });
   items.push({ i: -1, label: "完了" });
@@ -1283,7 +1286,9 @@ function editButtonAt(x, y) {
 }
 function dragBegin(x, y, erase, line) {
   const btn = editButtonAt(x, y);
-  if (btn) { if (!erase) { if (btn.i === -1) endEdit(); else if (btn.i === -2) openSlotEditor(); else if (btn.i === -3) G.editBarUp = !G.editBarUp; else G.editTool = btn.i; } return; }
+  if (btn) { if (!erase) { if (btn.i === -1) endEdit(); else if (btn.i === -2) openSlotEditor(); else if (btn.i === -3) G.editBarUp = !G.editBarUp; else if (btn.i === -4) undo(false); else if (btn.i === -5) undo(true);
+    else if (btn.i === 0 && G.editTool === 0) changeEditHp(x < btn.x + btn.w * 0.5 ? -1 : 1);   // 選んでいるときにもう一度押すと回数を変える（左半分で減らす・右半分で増やす）
+    else G.editTool = btn.i; } return; }
   let start;
   if (toolKind() === "edge") start = vertexAt(x, y);
   else { if (!cellAt(x, y)) return; start = cellAtClamped(x, y); }
@@ -1311,16 +1316,31 @@ function dragEnd(x, y) {
   }
   buildBlocks(); saveSoon();
 }
+// 手で置くブロックの固さを変える（1〜10回）
+function changeEditHp(d) {
+  G.editHp = clamp((G.editHp || 1) + d, 1, EDIT_HP_MAX); G.editTool = 0;
+  toast(`ブロックの固さ ${G.editHp} 回`, 1);
+}
 function editKey(k) {
   if (["enter", "escape", " "].includes(k)) endEdit();
   else if (k === "tab") G.editTool = (G.editTool + 1) % EDIT_TOOLS.length;
+  else if (k === "1" && G.editTool === 0) changeEditHp(G.editHp >= EDIT_HP_MAX ? 1 - G.editHp : 1);   // もう一度 1 で回数を1つ増やす（10の次は1）
   else if (/^[1-9]$/.test(k) && +k <= EDIT_TOOLS.length) G.editTool = +k - 1;
-  else if (k === "0" && EDIT_TOOLS.length >= 10) G.editTool = 9;
+  else if (k === "[" || k === "q" || k === "arrowdown" || k === "arrowleft") changeEditHp(-1);
+  else if (k === "]" || k === "e" || k === "arrowup" || k === "arrowright") changeEditHp(1);
   else if (k === "delete" || k === "backspace") {
     pushUndo(); S.customWalls = {}; S.customEdges = {}; S.customHp = {}; S.countArea = {}; buildBlocks(); saveSoon();
   }
 }
 function drawEdit() {
+  // 2回以上のブロックに、何回で壊れるかの数字を出す
+  if (S.cw >= 8 && S.ch >= 7) {
+    const fs = Math.min(10, S.ch - 2);
+    for (let r = 0; r < S.rows; r++) for (let c = 0; c < S.cols; c++) {
+      const b = G.grid[r][c]; if (!b || b.wall || b.maxhp <= 1) continue;
+      text(String(b.maxhp), G.ix + c * S.cw + S.cw / 2, G.iy + r * S.ch + S.ch / 2 + 0.5, fs, "#FFFFFF", "center", true, S.cw);
+    }
+  }
   // 公開率に数える範囲：決めてあれば、範囲の外を暗く、範囲の中をうすい緑にする
   if (G.countOn) {
     for (let r = 0; r < S.rows; r++) for (let c = 0; c < S.cols; c++) {
@@ -1379,9 +1399,9 @@ function drawEdit() {
     box(b.x, b.y, b.w, b.h, fill, on || over ? "#FFFFFF" : "#777788");
     text(b.label, b.x + b.w / 2, b.y + b.h / 2, 10, on ? "#1E1E28" : "#FFFFFF", "center", true, b.w - 4);
   }
-  outlined("道具はクリックか 1〜9・0・Tab　ドラッグで四角くまとめて置く　Shift＋ドラッグでまっすぐ　右ドラッグで消す", G.W / 2, T + 60, 10);
+  outlined("道具はクリックか 1〜8・Tab　固さは ◀▶・ホイール・[ ]　ドラッグで四角くまとめて置く　Shift＋ドラッグでまっすぐ　右ドラッグで消す", G.W / 2, T + 60, 10);
   const hard = Object.values(S.customHp).filter(v => v > 1).length;
-  outlined(`Ctrl+Z 戻す　Delete 全部消す　Enter / Esc 戻る　（壁 ${G.wallCells.size}・線 ${G.wallEdges.size}・固いブロック ${hard}・数えるブロック ${G.countOn ? G.total : "全部"}）`,
+  outlined(`U / Ctrl+Z 戻す　Shift+U やり直す　Delete 全部消す　Enter / Esc 戻る　（壁 ${G.wallCells.size}・線 ${G.wallEdges.size}・固いブロック ${hard}・数えるブロック ${G.countOn ? G.total : "全部"}）`,
            G.W / 2, T + 76, 10);
   ctx.globalAlpha = 1;
 }
@@ -1655,7 +1675,7 @@ function openShareEditor() {
       <button id="sh_load" style="padding:5px 10px;font-weight:bold">貼り付けたコードを読み込む</button>
     </div>
     <div style="color:#aab;margin-top:8px">※ 「設定つきURL」を OBS のブラウザソースの URL にすると、初めて開いたときにその設定で始まります（GitHub Pages などで公開しているときだけ）。<br>
-      ※ 読み込むと、今の設定は上書きされます（Ctrl+Z で1つ戻せます）。</div>
+      ※ 読み込むと、今の設定は上書きされます（U か Ctrl+Z で1つ戻せます）。</div>
     <div style="display:flex;justify-content:flex-end;margin-top:10px"><button id="sh_close" style="padding:6px 16px">閉じる</button></div>
   </div>`;
   document.body.appendChild(wrap);
@@ -1732,7 +1752,7 @@ function openSlotEditor() {
       </div>
       <div style="color:#aab">※ OBS の中ではファイルの保存・選択ができないことがあります。そのときはブラウザ（Chrome など）でこのページを開いて使ってください。</div>
     </div>
-    <div style="color:#aab;margin-top:8px">※ 読み込むと、今の設定は上書きされます（Ctrl+Z で1つ戻せます）。</div>
+    <div style="color:#aab;margin-top:8px">※ 読み込むと、今の設定は上書きされます（U か Ctrl+Z で1つ戻せます）。</div>
     <div style="display:flex;justify-content:flex-end;margin-top:10px"><button id="sl_close" style="padding:6px 16px">閉じる</button></div>
   </div>`;
   document.body.appendChild(wrap);
@@ -2032,6 +2052,8 @@ addEventListener("keydown", e => {
   if (k === "f2") { document.body.classList.toggle("checker"); return; }
   if (G.menu) { menuKey(k); return; }
   if (ctrl && (k === "z" || k === "y") && (G.state === "title" || G.state === "edit")) { e.preventDefault(); undo(k === "y"); return; }
+  // OBS の対話ウィンドウでは Ctrl+Z が OBS 側に取られることがあるので、U でも戻せるようにする（Shift+U でやり直す）
+  if (!ctrl && k === "u" && (G.state === "title" || G.state === "edit")) { undo(e.shiftKey); return; }
   if (G.state === "edit") { editKey(k); return; }
   if (G.state === "title" && G.inputBuf !== null) { titleKey(k, e); return; }
   if (k === "escape") { if (G.help) G.help = false; else openMenu(); return; }
@@ -2100,6 +2122,7 @@ cv.addEventListener("wheel", e => {
     if (G.titleIndex < n) G.titleIndex = clamp(G.titleIndex, G.titleScroll, G.titleScroll + vis - 1);
     e.preventDefault(); return;
   }
+  if (G.state === "edit" && !G.menu && !G.modal) { changeEditHp(e.deltaY > 0 ? -1 : 1); e.preventDefault(); return; }
   if (G.state === "play" && !G.menu && G.balls.some(b => b.stuck)) {
     G.aim = clamp(G.aim + (e.deltaY > 0 ? 3 : -3), -65, 65); e.preventDefault();
   }
