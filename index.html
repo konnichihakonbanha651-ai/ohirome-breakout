@@ -40,11 +40,12 @@ const PRESET_WALL = ["壊れない", "壊せる"];
 // ---- 初期設定（「設定を初期値に戻す」でこの値に戻る） ----
 const DEFAULTS = {
   cols: 30, rows: 40, cw: 20, ch: 12,        // ブロックの数・大きさ
-  speed: 400, ballR: 2, baseSpeed: 480,      // 玉（速さは baseSpeed の何%か）
+  speed: 30, ballR: 2, baseSpeed: 480,      // 玉（速さは baseSpeed の何%か）
   itemRate: 5, maxBalls: 500,               // アイテム
   hpTop: 1, hpBottom: 1,                     // ブロックの固さ
   wallShape: 4, wallKind: 0, wallSize: 50, presetWall: 0, breakHp: 3,
   customWalls: {}, customEdges: {}, customHp: {},   // 手で置いた壁・線・固さ
+  countArea: {},   // 公開率（％）に数えるマス。空なら全部のマスを数える
   volume: 0, soundOn: true, soundTone: 0,   // 音色 0 = やさしい / 1 = ファミコン風（とがった音）
   paddleW: 170, paddleLenMul: 0.7, paddleH: 14, paddleAngle: 70, paddleSpeed: 200,
   guideOn: true, guideLen: 60, guideWidth: 2,
@@ -335,15 +336,19 @@ function makeCell(r, c, wallKind) {
   return b;
 }
 
+// 公開率に数えるマスか（「数える範囲」を1つも決めていなければ、全部数える）
+function inCount(r, c) { return !G.countOn || !!S.countArea[`${r},${c}`]; }
 function buildBlocks() {
   relayout();
+  if (!S.countArea || typeof S.countArea !== "object") S.countArea = {};
+  G.countOn = Object.keys(S.countArea).length > 0;
   const w = computeWalls();
   G.wallCells = w.cells; G.wallEdges = w.edges;
   G.grid = [];
   let count = 0;
   for (let r = 0; r < S.rows; r++) {
     G.grid.push(new Array(S.cols).fill(null));
-    for (let c = 0; c < S.cols; c++) { const m = makeCell(r, c, G.wallCells.get(`${r},${c}`)); if (m && !m.wall) count++; }
+    for (let c = 0; c < S.cols; c++) { const m = makeCell(r, c, G.wallCells.get(`${r},${c}`)); if (m && !m.wall && inCount(r, c)) count++; }
   }
   G.total = count; G.opened = 0;
   G.edges = new Map();
@@ -606,15 +611,21 @@ function isConnected(blk, ri, ci) {
   }
   return cellFilled(ri - 1, ci) || cellFilled(ri + 1, ci) || cellFilled(ri, ci - 1) || cellFilled(ri, ci + 1);
 }
-// 壊れない壁の間で同じ跳ね返りを繰り返していたら（ブロックにもバーにも当たらない）、向きを少し変えて抜け出させる
+// 本当に閉じ込められたときだけ（ブロックにもバーにも当たらず、狭い範囲で跳ね返り続けている）、向きを少し変えて抜け出させる
+// 細い通り道を進んでいるだけのとき（跳ね返りは多いが、ちゃんと移動している）は、角度を変えない
 function unstick(b) {
   if (G.dry) return;
-  b.loop = (b.loop || 0) + 1;
-  if (b.loop < 24) return;
+  if (!(b.loop > 0)) { b.loop = 0; b.lx0 = b.lx1 = b.x; b.ly0 = b.ly1 = b.y; }
+  b.loop++;
+  b.lx0 = Math.min(b.lx0, b.x); b.lx1 = Math.max(b.lx1, b.x);
+  b.ly0 = Math.min(b.ly0, b.y); b.ly1 = Math.max(b.ly1, b.y);
+  const small = b.lx1 - b.lx0 < 3 * S.cw + 4 * S.ballR && b.ly1 - b.ly0 < 3 * S.ch + 4 * S.ballR;
+  if (b.loop >= 30 && !small) { b.loop = 0; return; }   // 動いている：数え直し
+  if (b.loop < 30) return;
   b.loop = 0;
   const a = (Math.random() < 0.5 ? -1 : 1) * (0.25 + Math.random() * 0.35);   // 約15〜35度
-  const c = Math.cos(a), s = Math.sin(a), vx = b.vx, vy = b.vy;
-  b.vx = vx * c - vy * s; b.vy = vx * s + vy * c;
+  const c = Math.cos(a), sn = Math.sin(a), vx = b.vx, vy = b.vy;
+  b.vx = vx * c - vy * sn; b.vy = vx * sn + vy * c;
   normalize(b);
 }
 function bounceOff(b, blk, dx, dy, px, py, ri, ci) {
@@ -665,7 +676,7 @@ function damage(ri, ci, force) {
   if (!blk || blk.wall) return;
   blk.hp = force ? 0 : blk.hp - 1;
   if (blk.hp > 0) { paintCell(ri, ci); playHitSound(ri / Math.max(1, S.rows - 1), true); return; }
-  G.grid[ri][ci] = null; G.opened++;
+  G.grid[ri][ci] = null; if (inCount(ri, ci)) G.opened++;
   paintCell(ri, ci);
   if (S.debris) spawnDebris(blk, 4);
   playHitSound(ri / Math.max(1, S.rows - 1), false);
@@ -790,7 +801,7 @@ function popRow(rid, r, cells) {
   if (rid !== G.roundId) return;
   for (const c of cells) {
     const b = G.grid[r][c]; if (!b) continue;
-    G.grid[r][c] = null; if (!b.wall) G.opened++;
+    G.grid[r][c] = null; if (!b.wall && inCount(r, c)) G.opened++;
     paintCell(r, c);
   }
   Snd.play("block", r / Math.max(1, S.rows - 1));
@@ -971,7 +982,7 @@ function holdStep(i, el) {
   return big * 4;
 }
 
-const APP_VERSION = "2026-12-05 初期設定11";
+const APP_VERSION = "2026-12-05 数える範囲14";
 function drawTitle() {
   G.rects = [];
   const n = TITLE_ROWS.length;
@@ -1148,7 +1159,7 @@ function undo(redo) {
 const EDIT_TOOLS = [
   ["b1", "ブロック（1回）", "cell"], ["b2", "ブロック（2回）", "cell"], ["b3", "ブロック（3回）", "cell"],
   ["wf", "壊れない壁", "cell"], ["wb", "壊せる壁", "cell"], ["lf", "壊れない線", "edge"], ["lb", "壊せる線", "edge"],
-  ["be", "ブロックを消す", "cell"], ["le", "線を消す", "edge"],
+  ["be", "ブロックを消す", "cell"], ["le", "線を消す", "edge"], ["ca", "数える範囲", "cell"],
 ];
 const toolErases = () => ["be", "le"].includes(EDIT_TOOLS[G.editTool][0]);
 const toolKind = () => EDIT_TOOLS[G.editTool][2];
@@ -1186,6 +1197,7 @@ function edgeAt(x, y) {
 }
 function toolHas(target) {
   const key = EDIT_TOOLS[G.editTool][0];
+  if (key === "ca") return !!S.countArea[target];
   if (key === "be") return !(target in S.customWalls) && S.customHp[target] === 0;
   if (key === "le") return false;
   if (key[0] === "b") return !(target in S.customWalls) && S.customHp[target] === +key[1];
@@ -1195,6 +1207,7 @@ function toolHas(target) {
 function toolApply(target, want) {
   const key = EDIT_TOOLS[G.editTool][0];
   if (key === "le") { if (want) delete S.customEdges[target]; return; }   // 線を消す（右ドラッグでは何もしない）
+  if (key === "ca") { if (want) S.countArea[target] = 1; else delete S.countArea[target]; return; }   // 公開率に数える範囲
   if (key === "be") {   // ブロックを消す：そのマスを空にする（壁も消す）。右ドラッグで元に戻す
     delete S.customWalls[target];
     if (want) S.customHp[target] = 0; else delete S.customHp[target];
@@ -1242,7 +1255,7 @@ function dragTargets(d) {
 }
 // 編集画面の下に並ぶボタン（道具7つ ＋ 完了）
 // 道具の短い名前（ボタン用）
-const EDIT_SHORT = ["ブロック1回", "ブロック2回", "ブロック3回", "壊れない壁", "壊せる壁", "壊れない線", "壊せる線", "ブロック消す", "線を消す"];
+const EDIT_SHORT = ["ブロック1回", "ブロック2回", "ブロック3回", "壊れない壁", "壊せる壁", "壊れない線", "壊せる線", "ブロック消す", "線を消す", "数える範囲"];
 const EDIT_BAR_H = 84;
 // 道具ボタンの帯の位置：ブロックの下にすき間があればそこ。なければ画面の下（「上へ」で上に移せる）
 function editBarTop() {
@@ -1253,7 +1266,7 @@ function editBarTop() {
 const editBarFloats = () => G.iy + G.ah + 4 + EDIT_BAR_H > G.H;   // ブロックに重なる位置にあるか
 function editButtons() {
   const T = editBarTop(), out = [];
-  const items = EDIT_TOOLS.map((t, i) => ({ i, label: `${i + 1} ${EDIT_SHORT[i] || t[1]}` }));
+  const items = EDIT_TOOLS.map((t, i) => ({ i, label: `${(i + 1) % 10} ${EDIT_SHORT[i] || t[1]}` }));
   items.push({ i: -2, label: "保存・読込" });
   if (editBarFloats()) items.push({ i: -3, label: G.editBarUp ? "▼ 下へ" : "▲ 上へ" });
   items.push({ i: -1, label: "完了" });
@@ -1302,11 +1315,19 @@ function editKey(k) {
   if (["enter", "escape", " "].includes(k)) endEdit();
   else if (k === "tab") G.editTool = (G.editTool + 1) % EDIT_TOOLS.length;
   else if (/^[1-9]$/.test(k) && +k <= EDIT_TOOLS.length) G.editTool = +k - 1;
+  else if (k === "0" && EDIT_TOOLS.length >= 10) G.editTool = 9;
   else if (k === "delete" || k === "backspace") {
-    pushUndo(); S.customWalls = {}; S.customEdges = {}; S.customHp = {}; buildBlocks(); saveSoon();
+    pushUndo(); S.customWalls = {}; S.customEdges = {}; S.customHp = {}; S.countArea = {}; buildBlocks(); saveSoon();
   }
 }
 function drawEdit() {
+  // 公開率に数える範囲：決めてあれば、範囲の外を暗く、範囲の中をうすい緑にする
+  if (G.countOn) {
+    for (let r = 0; r < S.rows; r++) for (let c = 0; c < S.cols; c++) {
+      ctx.fillStyle = S.countArea[`${r},${c}`] ? "rgba(90,255,140,0.22)" : "rgba(0,0,0,0.45)";
+      ctx.fillRect(G.ix + c * S.cw, G.iy + r * S.ch, S.cw, S.ch);
+    }
+  }
   // マウスの下の「置ける場所」と、ドラッグ中の仮の線
   if (G.drag && G.drag.moved) {
     const color = G.drag.erase || toolErases() ? "#FF5A5A" : "#FFD34E";
@@ -1358,9 +1379,9 @@ function drawEdit() {
     box(b.x, b.y, b.w, b.h, fill, on || over ? "#FFFFFF" : "#777788");
     text(b.label, b.x + b.w / 2, b.y + b.h / 2, 10, on ? "#1E1E28" : "#FFFFFF", "center", true, b.w - 4);
   }
-  outlined("道具はクリックか 1〜9・Tab　ドラッグで四角くまとめて置く　Shift＋ドラッグでまっすぐ　右ドラッグで消す", G.W / 2, T + 60, 10);
+  outlined("道具はクリックか 1〜9・0・Tab　ドラッグで四角くまとめて置く　Shift＋ドラッグでまっすぐ　右ドラッグで消す", G.W / 2, T + 60, 10);
   const hard = Object.values(S.customHp).filter(v => v > 1).length;
-  outlined(`Ctrl+Z 戻す　Delete 全部消す　Enter / Esc 戻る　（壁 ${G.wallCells.size}・線 ${G.wallEdges.size}・固いブロック ${hard}）`,
+  outlined(`Ctrl+Z 戻す　Delete 全部消す　Enter / Esc 戻る　（壁 ${G.wallCells.size}・線 ${G.wallEdges.size}・固いブロック ${hard}・数えるブロック ${G.countOn ? G.total : "全部"}）`,
            G.W / 2, T + 76, 10);
   ctx.globalAlpha = 1;
 }
@@ -1675,7 +1696,7 @@ function nowText() { const d = new Date(), z = n => String(n).padStart(2, "0"); 
 
 // 「配置だけ読み込む」で使う項目（ブロックの数・大きさ・固さ、壁、手で置いた壁・線・空きマス）
 const LAYOUT_KEYS = ["cols", "rows", "cw", "ch", "hpTop", "hpBottom", "wallShape", "wallKind", "wallSize", "presetWall",
-                     "breakHp", "customWalls", "customEdges", "customHp"];
+                     "breakHp", "customWalls", "customEdges", "customHp", "countArea"];
 function applyLayout(obj) {
   pushUndo();
   for (const k of LAYOUT_KEYS) if (k in obj) S[k] = clone(obj[k]);
